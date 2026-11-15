@@ -204,6 +204,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initLock();
   initModal();
   initTradesModal();
+  initDayTradesModal();
   $('accountFilter').addEventListener('change', (e) => { currentAccount = e.target.value; refreshDashboard(); });
   $('eaFilter').addEventListener('change', (e) => { currentEA = e.target.value; refreshDashboard(); });
   $('profileFilter').addEventListener('change', (e) => {
@@ -263,6 +264,11 @@ async function refreshDashboard(spin = false) {
     if (tmState.open && tmState.ea) {
       const sig = filterSignature();
       if (sig !== tmState.sig) { tmState.sig = sig; loadEATrades(false); }
+    }
+    // keep an open calendar day in sync with the top filters
+    if (dayState.open && dayState.date) {
+      const sig = filterSignature();
+      if (sig !== dayState.sig) { dayState.sig = sig; loadDayTrades(); }
     }
     lucide.createIcons();
     firstLoad = false;
@@ -677,31 +683,330 @@ function renderDrawdownTable(eas) {
     <td class="p-3 text-right font-mono text-xs ${ea.floating_now >= 0 ? 'text-cyan-400' : 'text-rose-400'}" data-testid="ea-drawdown-floating-${i}">${formatUSD(ea.floating_now)}</td></tr>`).join('');
 }
 
-// 5. CALENDAR
+// 5. CALENDAR — month heatmap · weekly totals · per-day trade drill-down
+const CAL_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const CAL_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const CAL_DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+let calendarMode = 'days';
+let calendarPayload = null;
+let calendarOpenWeek = null;
+let dayState = { open: false, date: null, sig: '', data: null, ea: 'all', sort: 'close' };
+
+const calKey = (y, m, d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+const calDayLabel = (k) => String(k || '').replace(/-/g, '.');
+const calWeekday = (k) => {
+  const [y, m, d] = String(k).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
+};
+const calMs = (s) => Date.parse(String(s).replace(/\./g, '-').replace(' ', 'T').slice(0, 19) + 'Z');
+const calClock = (s) => (s ? String(s).replace(/\./g, '-').slice(11, 19) || '—' : '—');
+const calStamp = (open, close) => {
+  if (!open) return '—';
+  const o = String(open).replace(/\./g, '-');
+  return o.slice(0, 10) === String(close).replace(/\./g, '-').slice(0, 10) ? calClock(open) : `${o.slice(5, 10)} ${calClock(open)}`;
+};
+const calHeld = (open, close) => {
+  const a = calMs(open), b = calMs(close);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return '—';
+  const s = Math.max(0, Math.round((b - a) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${String(m % 60).padStart(2, '0')}m`;
+  return `${Math.floor(h / 24)}d ${String(h % 24).padStart(2, '0')}h`;
+};
+const calPrice = (v) => {
+  const n = Number(v);
+  if (!n) return '—';
+  return n.toFixed(Math.abs(n) >= 100 ? 2 : Math.abs(n) >= 10 ? 3 : 5);
+};
+const calHeat = (v, maxAbs) => {
+  const a = 0.06 + 0.34 * Math.min(1, Math.abs(v) / Math.max(maxAbs, 1));
+  return `background: rgba(${v >= 0 ? '16,185,129' : '244,63,94'}, ${a.toFixed(3)});`;
+};
+const calTone = (v) => (v >= 0 ? 'text-emerald-400' : 'text-rose-400');
+
+// Monday-first week buckets for the month currently on screen
+function calWeeks(y, m, dayMap) {
+  const dim = new Date(y, m, 0).getDate();
+  const firstDow = new Date(y, m - 1, 1).getDay();
+  const offset = firstDow === 0 ? 6 : firstDow - 1;
+  const cells = [];
+  for (let i = 0; i < offset; i++) cells.push(null);
+  for (let d = 1; d <= dim; d++) cells.push(calKey(y, m, d));
+  while (cells.length % 7) cells.push(null);
+  const weeks = [];
+  for (let i = 0; i < cells.length; i += 7) {
+    const slice = cells.slice(i, i + 7);
+    const present = slice.map((k) => (k && dayMap[k] ? dayMap[k] : null)).filter(Boolean);
+    const keys = slice.filter(Boolean);
+    weeks.push({
+      index: weeks.length,
+      cells: slice,
+      days: present,
+      total: present.reduce((s2, d) => s2 + d.profit, 0),
+      trades: present.reduce((s2, d) => s2 + d.trades_count, 0),
+      winDays: present.filter((d) => d.profit > 0).length,
+      lossDays: present.filter((d) => d.profit < 0).length,
+      first: keys[0],
+      last: keys[keys.length - 1],
+      label: 'W' + (weeks.length + 1)
+    });
+  }
+  return weeks;
+}
+
+function calSummary(days, total) {
+  const best = days.reduce((a, d) => (!a || d.profit > a.profit ? d : a), null);
+  const worst = days.reduce((a, d) => (!a || d.profit < a.profit ? d : a), null);
+  return {
+    trading: days.length,
+    trades: days.reduce((s2, d) => s2 + d.trades_count, 0),
+    winDays: days.filter((d) => d.profit > 0).length,
+    lossDays: days.filter((d) => d.profit < 0).length,
+    best,
+    worst,
+    avg: days.length ? total / days.length : 0
+  };
+}
+
+function renderCalendarSummary(s) {
+  const chip = (label, value, cls = 'text-slate-200') =>
+    `<div class="cal-stat"><span class="cal-stat-label">${label}</span><span class="cal-stat-value ${cls}">${value}</span></div>`;
+  $('calendarSummary').innerHTML = [
+    chip('Trading days', s.trading),
+    chip('Trades', s.trades),
+    chip('Win days', s.winDays, 'text-emerald-400'),
+    chip('Loss days', s.lossDays, 'text-rose-400'),
+    chip('Best day', s.best ? formatUSD(s.best.profit) : '—', 'text-emerald-400'),
+    chip('Worst day', s.worst ? formatUSD(s.worst.profit) : '—', 'text-rose-400'),
+    chip('Avg / day', formatUSD(s.avg), calTone(s.avg))
+  ].join('');
+}
+
+function calCellHtml(key, dayMap, maxAbs, todayStr) {
+  const dd = dayMap[key];
+  const dayNum = Number(key.slice(8));
+  const isToday = key === todayStr;
+  const active = dayState.open && dayState.date === key;
+  if (!dd) {
+    return `<div class="cal-cell cal-cell-empty ${isToday ? 'cal-today' : ''}"><span class="cal-daynum">${dayNum}</span><span class="cal-none">—</span></div>`;
+  }
+  const pos = dd.profit >= 0;
+  const title = `${calDayLabel(key)} · ${dd.trades_count} trade${dd.trades_count === 1 ? '' : 's'} · ${dd.wins}W ${dd.losses}L · ${formatUSD(dd.profit)}`;
+  return `<button type="button" class="cal-cell cal-cell-data ${pos ? 'cal-win' : 'cal-loss'} ${isToday ? 'cal-today' : ''} ${active ? 'cal-active' : ''}" data-cal-day="${key}" data-testid="calendar-day-${key}" title="${esc(title)}" style="${calHeat(dd.profit, maxAbs)}">
+      <span class="cal-cell-top"><span class="cal-daynum">${dayNum}</span><span class="cal-wl">${dd.wins}W ${dd.losses}L</span></span>
+      <span class="cal-cell-bot"><span class="cal-pnl">${formatUSD(dd.profit)}</span><span class="cal-meta">${dd.trades_count}t</span></span>
+    </button>`;
+}
+
+function renderCalendarGrid(d, weeks, dayMap) {
+  const maxAbs = Math.max(1, ...d.days.map((x) => Math.abs(x.profit)));
+  const todayStr = toYMD(new Date());
+  let html = '';
+  weeks.forEach((w) => {
+    w.cells.forEach((key) => {
+      html += key ? calCellHtml(key, dayMap, maxAbs, todayStr) : '<div class="cal-cell cal-cell-pad"></div>';
+    });
+    const pos = w.total >= 0;
+    const empty = !w.days.length;
+    html += `<button type="button" class="cal-week" data-week-jump="${w.index}" data-testid="calendar-week-${w.index}" title="${w.label} · ${w.days.length} trading day(s) · ${w.trades} trades · click to list the week">
+        <span class="cal-week-label">${w.label}</span>
+        <span class="cal-week-pnl ${empty ? 'text-slate-600' : pos ? 'text-emerald-400' : 'text-rose-400'}">${empty ? '—' : formatUSD(w.total)}</span>
+        <span class="cal-week-meta">${empty ? 'no trades' : `${w.days.length}d · ${w.trades}t`}</span>
+      </button>`;
+  });
+  $('calendarGrid').innerHTML = `<div class="cal-grid">${html}</div>`;
+}
+
+function renderCalendarWeeks(d, weeks) {
+  const maxAbs = Math.max(1, ...weeks.map((w) => Math.abs(w.total)));
+  const head = `<div class="cal-wthead"><span>Week</span><span>Period</span><span class="text-center">Trading days</span><span class="text-center">Trades</span><span class="text-center">Win / loss days</span><span>Share</span><span class="text-right">Week P&amp;L</span></div>`;
+  const rows = weeks.map((w) => {
+    const open = calendarOpenWeek === w.index;
+    const bar = Math.min(100, (Math.abs(w.total) / maxAbs) * 100);
+    const chips = open
+      ? `<div class="cal-wdays">${w.days.length ? w.days.map((day) => `
+            <button type="button" class="cal-dchip" data-cal-day="${day.date}" data-testid="calendar-week-day-${day.date}" style="${calHeat(day.profit, maxAbs)}">
+              <span class="cal-dchip-date">${calDayLabel(day.date).slice(5)}</span>
+              <span class="cal-dchip-pnl ${calTone(day.profit)}">${formatUSD(day.profit)}</span>
+              <span class="cal-dchip-meta">${day.trades_count}t · ${day.wins}W ${day.losses}L</span>
+            </button>`).join('') : '<span class="text-[11px] text-slate-600">No trades closed this week.</span>'}</div>`
+      : '';
+    return `<div class="cal-wrow ${open ? 'is-open' : ''}" data-week-toggle="${w.index}" data-testid="calendar-week-summary-${w.index}">
+        <div class="cal-wrow-main">
+          <span class="font-display text-xs font-bold text-cyan-300">${w.label}</span>
+          <span class="font-mono text-[11px] text-slate-400">${calDayLabel(w.first).slice(5)} → ${calDayLabel(w.last).slice(5)}</span>
+          <span class="text-center font-mono text-xs text-slate-300">${w.days.length}</span>
+          <span class="text-center font-mono text-xs text-slate-400">${w.trades}</span>
+          <span class="text-center font-mono text-[11px]"><span class="text-emerald-400">${w.winDays}W</span> <span class="text-rose-400">${w.lossDays}L</span></span>
+          <span class="cal-wbar-wrap"><span class="cal-wbar ${w.total >= 0 ? 'bg-emerald-400' : 'bg-rose-400'}" style="width:${bar}%"></span></span>
+          <span class="text-right font-mono text-xs font-bold ${w.days.length ? calTone(w.total) : 'text-slate-600'}">${w.days.length ? formatUSD(w.total) : '—'}</span>
+        </div>
+        ${chips}
+      </div>`;
+  }).join('');
+  $('calendarGrid').innerHTML = `<div class="cal-wtable">${head}${rows}</div>`;
+}
+
+function renderCalendar() {
+  const d = calendarPayload;
+  if (!d) return;
+  const dayMap = {};
+  d.days.forEach((x) => { dayMap[x.date] = x; });
+  const weeks = calWeeks(d.year, d.month, dayMap);
+  renderCalendarSummary(calSummary(d.days, d.month_total_pnl));
+
+  $('calendarHead').classList.toggle('hidden', calendarMode !== 'days');
+  if (calendarMode === 'days') renderCalendarGrid(d, weeks, dayMap);
+  else renderCalendarWeeks(d, weeks);
+
+  $('calendarGrid').querySelectorAll('[data-cal-day]').forEach((b) => b.addEventListener('click', () => openDayTrades(b.dataset.calDay)));
+  $('calendarGrid').querySelectorAll('[data-week-toggle]').forEach((el) => el.addEventListener('click', () => {
+    calendarOpenWeek = calendarOpenWeek === Number(el.dataset.weekToggle) ? null : Number(el.dataset.weekToggle);
+    renderCalendar();
+  }));
+  $('calendarGrid').querySelectorAll('[data-week-jump]').forEach((el) => el.addEventListener('click', () => {
+    calendarMode = 'weeks';
+    calendarOpenWeek = Number(el.dataset.weekJump);
+    setCalendarModeButtons();
+    renderCalendar();
+  }));
+  lucide.createIcons();
+}
+
+function setCalendarModeButtons() {
+  document.querySelectorAll('[data-cal-mode]').forEach((b) => b.classList.toggle('is-active', b.dataset.calMode === calendarMode));
+}
+function setCalendarMode(mode) {
+  calendarMode = mode === 'weeks' ? 'weeks' : 'days';
+  calendarOpenWeek = null;
+  setCalendarModeButtons();
+  renderCalendar();
+}
+
 async function fetchCalendar() {
   const year = calendarDate.getFullYear(), month = calendarDate.getMonth() + 1;
   const d = await api(`/calendar?year=${year}&month=${month}&${filterQS()}`);
   if (!d) return;
-  const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-  $('calendarCurrentMonth').textContent = `${months[month - 1]} ${year}`;
-  const mt = $('calendarMonthTotal'); mt.textContent = formatUSD(d.month_total_pnl); mt.className = `font-bold ${d.month_total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
-  const map = {}; d.days.forEach((x) => { map[x.date] = x; });
-  const firstDay = new Date(year, month - 1, 1).getDay(); const offset = firstDay === 0 ? 6 : firstDay - 1;
-  const dim = new Date(year, month, 0).getDate(); const todayStr = toYMD(new Date());
-  let html = '';
-  for (let i = 0; i < offset; i++) html += '<div class="h-20 bg-slate-900/20 border border-white/5 rounded-xl opacity-20"></div>';
-  for (let day = 1; day <= dim; day++) {
-    const ds = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`; const dd = map[ds]; const isToday = ds === todayStr;
-    if (dd) {
-      const pos = dd.profit >= 0;
-      html += `<div class="h-20 p-2 rounded-xl border transition-all duration-300 hover:scale-[1.06] flex flex-col justify-between ${pos ? 'bg-emerald-950/30 border-emerald-500/25 hover:border-emerald-400/50' : 'bg-rose-950/30 border-rose-500/25 hover:border-rose-400/50'} ${isToday ? 'ring-2 ring-cyan-400/60' : ''}"><div class="flex justify-between items-center"><span class="text-xs font-bold ${isToday ? 'text-cyan-400' : 'text-slate-400'}">${day}</span><span class="text-[9px] px-1.5 py-0.5 rounded-full font-mono ${pos ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'}">${dd.wins}W ${dd.losses}L</span></div><div class="text-right"><span class="text-xs sm:text-sm font-extrabold block ${pos ? 'text-emerald-400' : 'text-rose-400'}">${formatUSD(dd.profit)}</span><span class="text-[9px] text-slate-500">${dd.trades_count}t</span></div></div>`;
-    } else {
-      html += `<div class="h-20 p-2 rounded-xl bg-slate-900/25 border border-white/5 flex flex-col justify-between ${isToday ? 'ring-2 ring-cyan-400/60' : ''}"><span class="text-xs ${isToday ? 'text-cyan-400 font-bold' : 'text-slate-600'}">${day}</span><span class="text-[11px] text-slate-700 text-right">—</span></div>`;
-    }
-  }
-  $('calendarGrid').innerHTML = html;
+  calendarPayload = d;
+  $('calendarCurrentMonth').textContent = `${CAL_MONTHS[month - 1]} ${year}`;
+  const mt = $('calendarMonthTotal');
+  mt.textContent = formatUSD(d.month_total_pnl);
+  mt.className = `font-bold ${d.month_total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
+  renderCalendar();
 }
-function changeMonth(delta) { calendarDate.setMonth(calendarDate.getMonth() + delta); fetchCalendar(); }
+function changeMonth(delta) { calendarDate.setMonth(calendarDate.getMonth() + delta); calendarOpenWeek = null; fetchCalendar(); }
+
+// ─── day drill-down: every trade closed on the selected day ───
+function initDayTradesModal() {
+  $('dayTradesModal').addEventListener('click', (e) => { if (e.target.closest('[data-cd-close]')) closeDayTrades(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && dayState.open) closeDayTrades(); });
+  document.querySelectorAll('[data-cal-mode]').forEach((b) => b.addEventListener('click', () => setCalendarMode(b.dataset.calMode)));
+}
+
+function closeDayTrades() {
+  dayState = { open: false, date: null, sig: '', data: null, ea: 'all', sort: 'close' };
+  document.body.classList.remove('modal-open');
+  const m = $('dayTradesModal'); m.classList.add('hidden'); m.classList.remove('flex');
+  $('calendarGrid').querySelectorAll('.cal-active').forEach((el) => el.classList.remove('cal-active'));
+}
+
+async function openDayTrades(date) {
+  if (!date) return;
+  dayState = { open: true, date, sig: filterSignature(), data: null, ea: 'all', sort: 'close' };
+  $('cdTitle').textContent = `${calDayLabel(date)} · ${calWeekday(date)}`;
+  $('cdSub').textContent = 'Trades closed on this day';
+  $('cdStats').innerHTML = '';
+  $('cdEAs').innerHTML = '';
+  $('cdBody').innerHTML = '<tr><td colspan="10" class="text-center py-12 text-slate-500">Loading trades…</td></tr>';
+  $('cdFooter').textContent = '—';
+  const m = $('dayTradesModal'); m.classList.remove('hidden'); m.classList.add('flex');
+  document.body.classList.add('modal-open');
+  lucide.createIcons();
+  await loadDayTrades();
+}
+
+async function loadDayTrades() {
+  if (!dayState.open || !dayState.date) return;
+  const d = await request(`/calendar/day?date=${encodeURIComponent(dayState.date)}&${filterQS()}`).catch((e) => {
+    if (!(e instanceof AuthError)) toast(e.message, 'error');
+    return null;
+  });
+  if (!d) return;
+  dayState.data = d;
+  renderDayTrades();
+}
+
+function renderDayTrades() {
+  const d = dayState.data;
+  if (!d) return;
+  const t = d.totals || {};
+  const all = d.trades || [];
+  const rows = dayState.ea === 'all' ? all : all.filter((x) => String(x.magic_number) === String(dayState.ea));
+  const sorted = rows.slice().sort((a, b) => {
+    if (dayState.sort === 'pnl') return b.net_profit - a.net_profit;
+    return calMs(a.close_time) - calMs(b.close_time);
+  });
+
+  $('cdSub').textContent = `${t.trades || 0} closed · ${(t.volume || 0).toFixed(2)} lots`;
+  const stat = (label, value, cls = 'text-white', sub = '') =>
+    `<div class="tm-stat"><span class="tm-stat-label">${label}</span><span class="tm-stat-value ${cls}">${value}</span>${sub ? `<span class="text-[10px] text-slate-500 font-mono">${sub}</span>` : ''}</div>`;
+  $('cdStats').innerHTML = [
+    stat('Day P&L', formatUSD(t.net_pnl || 0), (t.net_pnl || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'),
+    stat('Closed trades', t.trades || 0, 'text-white', `${t.wins || 0}W / ${t.losses || 0}L`),
+    stat('Volume', `${(t.volume || 0).toFixed(2)} lots`, 'text-cyan-300'),
+    stat('Best / worst', `${formatUSD(t.best || 0)}`, 'text-slate-200', `worst ${formatUSD(t.worst || 0)}`)
+  ].join('');
+
+  $('cdEAs').innerHTML = [
+    `<span class="cal-ea-label">By EA</span>`,
+    `<button type="button" class="cal-ea-chip ${dayState.ea === 'all' ? 'is-active' : ''}" data-cd-ea="all" data-testid="day-trades-filter-all">All (${all.length})</button>`,
+    ...(d.by_ea || []).map((e) =>
+      `<button type="button" class="cal-ea-chip ${String(dayState.ea) === String(e.magic_number) ? 'is-active' : ''}" data-cd-ea="${e.magic_number}" data-testid="day-trades-filter-${e.magic_number}">
+         <span class="cal-ea-dot" style="background:${esc(e.ea_color)}"></span>
+         <span class="cal-ea-name">${esc(e.ea_name)}</span>
+         <span class="${e.net_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'} font-mono">${formatUSD(e.net_pnl)}</span>
+         <span class="cal-ea-count">(${e.trades})</span>
+       </button>`)
+  ].join('');
+  $('cdEAs').querySelectorAll('[data-cd-ea]').forEach((b) => b.addEventListener('click', () => {
+    dayState.ea = b.dataset.cdEa;
+    renderDayTrades();
+  }));
+
+  const body = $('cdBody');
+  if (!sorted.length) {
+    body.innerHTML = '<tr><td colspan="10" class="text-center py-12 text-slate-500">No trades were closed on this day.</td></tr>';
+  } else {
+    body.innerHTML = sorted.map((x, i) => {
+      const tag = /^\s*(s\/l|sl|t\/p|tp)\b/i.exec(String(x.comment || ''));
+      const tagHtml = tag ? `<span class="cal-tag ${/^s/.test(tag[1].toLowerCase()) ? 'cal-tag-sl' : 'cal-tag-tp'}">${/^s/.test(tag[1].toLowerCase()) ? 'SL' : 'TP'}</span>` : '';
+      const buy = String(x.trade_type).toUpperCase() === 'BUY';
+      return `<tr class="${x.net_profit > 0 ? 'tm-row-win' : x.net_profit < 0 ? 'tm-row-loss' : ''}" data-testid="day-trades-row-${i}">
+        <td class="font-mono text-[11px] text-slate-600">${i + 1}</td>
+        <td class="font-mono text-[11px]">${esc(calStamp(x.open_time, x.close_time))}</td>
+        <td class="font-mono text-[11px]">${esc(calClock(x.close_time))} ${tagHtml}</td>
+        <td class="font-mono text-[11px] text-slate-400">${esc(calHeld(x.open_time, x.close_time))}</td>
+        <td><span class="cal-ea-cell"><span class="cal-ea-dot" style="background:${esc(x.ea_color)}"></span>${esc(x.ea_name)}</span></td>
+        <td class="font-mono text-[11px] text-slate-400">${esc(x.symbol)}</td>
+        <td><span class="tm-tag ${buy ? 'tm-tag-buy' : 'tm-tag-sell'}">${esc(String(x.trade_type).toUpperCase())}</span></td>
+        <td class="text-right font-mono text-[11px]">${Number(x.volume).toFixed(2)}</td>
+        <td class="text-right font-mono text-[11px] text-slate-400">${calPrice(x.open_price)} <span class="text-slate-600">→</span> <span class="text-slate-200">${calPrice(x.close_price)}</span></td>
+        <td class="text-right"><span class="tm-pnl ${x.net_profit > 0 ? 'tm-pnl-win' : x.net_profit < 0 ? 'tm-pnl-loss' : 'tm-pnl-flat'}">${formatUSD(x.net_profit)}</span></td>
+      </tr>`;
+    }).join('');
+  }
+
+  const cal = (calendarPayload && calendarPayload.days || []).find((x) => x.date === dayState.date);
+  const differs = cal ? Math.abs(Number(cal.profit) - Number(t.net_pnl || 0)) : 0;
+  $('cdFooter').innerHTML = dayState.ea !== 'all'
+    ? `showing ${sorted.length} of ${all.length} · <span class="${calTone(t.net_pnl || 0)}">${all.length} closed today (${formatUSD(t.net_pnl || 0)})</span>`
+    : `<span class="${calTone(t.net_pnl || 0)}">${all.length} closed today (${formatUSD(t.net_pnl || 0)})</span> ${!cal ? '' : differs < 0.005 ? '· matches the calendar cell' : `· calendar cell ${formatUSD(cal.profit)}`}`;
+  lucide.createIcons();
+}
 
 // 6. OPEN POSITIONS
 async function fetchPositions() {

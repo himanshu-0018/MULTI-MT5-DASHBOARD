@@ -677,6 +677,81 @@ router.get('/calendar', (req, res) => {
 });
 
 
+// ─── calendar drill-down: every trade closed on one day ───
+router.get('/calendar/day', (req, res) => {
+    try {
+        const date = String(req.query.date || '');
+        if (!isYMD(date)) return res.status(400).json({ success: false, error: 'date must be YYYY-MM-DD' });
+
+        const f = scopeFilter(req, { acc: 't.account_number', magic: 't.magic_number', date: 't.close_time' });
+        const rows = db.prepare(`
+            SELECT t.ticket, t.account_number, t.magic_number, t.symbol, t.trade_type, t.volume,
+                   t.open_price, t.close_price, t.open_time, t.close_time,
+                   t.profit, t.commission, t.swap, t.net_profit, t.comment
+            FROM trades t
+            WHERE ${DAY('t.close_time')} = ? ${f.sql}
+            ORDER BY REPLACE(t.close_time, '.', '-') ASC, t.id ASC
+            LIMIT 3000
+        `).all(date, ...f.params);
+
+        const reg = eaNameMap();
+        const trades = rows.map((t) => {
+            const eaName = nameOf(reg, t.magic_number);
+            const stored = reg[t.magic_number] && reg[t.magic_number].color;
+            return {
+                ticket: t.ticket,
+                account_number: t.account_number,
+                magic_number: t.magic_number,
+                ea_name: eaName,
+                ea_color: colorFor(eaName, stored),
+                symbol: t.symbol,
+                trade_type: String(t.trade_type || '').toUpperCase(),
+                volume: Number(t.volume) || 0,
+                open_price: Number(t.open_price) || 0,
+                close_price: Number(t.close_price) || 0,
+                open_time: t.open_time,
+                close_time: t.close_time,
+                comment: t.comment || '',
+                net_profit: r2(t.net_profit)
+            };
+        });
+
+        const byEaMap = new Map();
+        for (const t of trades) {
+            const cur = byEaMap.get(t.magic_number) || {
+                magic_number: t.magic_number, ea_name: t.ea_name, ea_color: t.ea_color,
+                trades: 0, wins: 0, losses: 0, net_pnl: 0
+            };
+            cur.trades += 1;
+            if (t.net_profit > 0) cur.wins += 1; else if (t.net_profit < 0) cur.losses += 1;
+            cur.net_pnl += t.net_profit;
+            byEaMap.set(t.magic_number, cur);
+        }
+
+        const pnl = trades.map((t) => t.net_profit);
+        res.json({
+            success: true,
+            date,
+            totals: {
+                trades: trades.length,
+                wins: pnl.filter((v) => v > 0).length,
+                losses: pnl.filter((v) => v < 0).length,
+                volume: r2(trades.reduce((a, t) => a + t.volume, 0)),
+                net_pnl: r2(pnl.reduce((a, v) => a + v, 0)),
+                best: pnl.length ? Math.max(...pnl) : 0,
+                worst: pnl.length ? Math.min(...pnl) : 0
+            },
+            by_ea: [...byEaMap.values()]
+                .map((e) => ({ ...e, net_pnl: r2(e.net_pnl) }))
+                .sort((a, b) => Math.abs(b.net_pnl) - Math.abs(a.net_pnl)),
+            trades
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+
 // ==========================================
 // 📉 DRAWDOWN ENGINE — balance (closed trades) + equity (closed + floating samples)
 // ==========================================

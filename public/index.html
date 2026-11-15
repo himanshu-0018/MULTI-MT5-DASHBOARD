@@ -222,15 +222,30 @@
     </section>
 
     <!-- CALENDAR -->
-    <section class="reveal glass rounded-2xl p-6 space-y-6">
+    <section class="reveal glass rounded-2xl p-6 space-y-5" data-testid="calendar-section">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-white/5">
-        <div><h2 class="text-lg font-bold text-white flex items-center gap-2 font-display"><i data-lucide="calendar-days" class="w-5 h-5 text-emerald-400"></i>Daily P&amp;L Calendar</h2><p class="text-xs text-slate-500 mt-0.5">Day-by-day profitability heatmap</p></div>
-        <div class="flex items-center gap-3">
+        <div>
+          <h2 class="text-lg font-bold text-white flex items-center gap-2 font-display"><i data-lucide="calendar-days" class="w-5 h-5 text-emerald-400"></i>Daily P&amp;L Calendar</h2>
+          <p class="text-xs text-slate-500 mt-0.5">Click any day for its trades · weekly P&amp;L on the right · switch to Weeks for the breakdown</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="flex items-center bg-slate-900/70 border border-white/10 rounded-xl p-0.5" data-testid="calendar-mode-toggle">
+            <button type="button" data-cal-mode="days" class="cal-mode-btn is-active px-3 py-1.5 text-xs font-semibold rounded-lg transition">Days</button>
+            <button type="button" data-cal-mode="weeks" class="cal-mode-btn px-3 py-1.5 text-xs font-semibold rounded-lg transition">Weeks</button>
+          </div>
           <div class="bg-slate-900/70 border border-white/10 px-4 py-1.5 rounded-xl text-sm font-semibold flex items-center gap-2"><span class="text-slate-400">Monthly:</span><span id="calendarMonthTotal" class="font-bold text-emerald-400">$0.00</span></div>
           <div class="flex items-center bg-slate-900/70 border border-white/10 rounded-xl overflow-hidden p-0.5"><button onclick="changeMonth(-1)" data-testid="calendar-prev-month" class="p-1.5 hover:bg-white/10 text-slate-400 hover:text-white rounded-lg transition"><i data-lucide="chevron-left" class="w-4 h-4"></i></button><span id="calendarCurrentMonth" class="px-3 text-sm font-medium text-slate-200 w-32 text-center">—</span><button onclick="changeMonth(1)" data-testid="calendar-next-month" class="p-1.5 hover:bg-white/10 text-slate-400 hover:text-white rounded-lg transition"><i data-lucide="chevron-right" class="w-4 h-4"></i></button></div>
         </div>
       </div>
-      <div><div class="grid grid-cols-7 gap-2 text-center text-[11px] font-bold text-slate-500 uppercase tracking-widest mb-2"><div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div><div>Sun</div></div><div id="calendarGrid" class="grid grid-cols-7 gap-2"></div></div>
+
+      <div id="calendarSummary" class="cal-summary" data-testid="calendar-summary"></div>
+
+      <div>
+        <div id="calendarHead" class="cal-grid cal-head">
+          <div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div><div>Sun</div><div class="cal-head-week">Week</div>
+        </div>
+        <div id="calendarGrid" class="cal-body"></div>
+      </div>
     </section>
 
     <!-- ACCOUNTS + POSITIONS -->
@@ -303,6 +318,45 @@
           <tbody id="tmBody" data-testid="ea-trades-body"></tbody>
         </table>
         <div id="tmMore" class="mt-4 hidden items-center justify-center"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ CALENDAR DAY MODAL (every trade closed on the selected day) ═══ -->
+  <div id="dayTradesModal" class="fixed inset-0 z-[85] hidden items-center justify-center p-3 sm:p-5" data-testid="day-trades-modal">
+    <div class="absolute inset-0 bg-black/75 backdrop-blur-sm" data-cd-close="1"></div>
+    <div class="tm-card glass gradient-border rounded-2xl w-full max-w-5xl relative flex flex-col max-h-[92vh]">
+      <div class="flex items-center justify-between gap-3 px-5 sm:px-6 pt-5 pb-4 border-b border-white/5">
+        <div class="min-w-0">
+          <h3 id="cdTitle" data-testid="day-trades-title" class="font-display text-base sm:text-lg font-bold text-white truncate">Trades</h3>
+          <p id="cdSub" class="text-[11px] text-slate-500 mt-0.5 font-mono">—</p>
+        </div>
+        <button type="button" class="icon-btn shrink-0" data-cd-close="1" data-testid="day-trades-close-button" title="Close (esc)"><i data-lucide="x" class="w-4 h-4"></i></button>
+      </div>
+      <div id="cdStats" class="grid grid-cols-2 sm:grid-cols-4 gap-3 px-5 sm:px-6 pt-4"></div>
+      <div id="cdEAs" class="flex flex-wrap items-center gap-2 px-5 sm:px-6 pt-4"></div>
+      <div class="flex-1 overflow-auto px-5 sm:px-6 pb-4 pt-4">
+        <table class="tm-table w-full text-left whitespace-nowrap">
+          <thead>
+            <tr>
+              <th class="rounded-l-lg">#</th>
+              <th>Opened</th>
+              <th>Closed</th>
+              <th>Held</th>
+              <th>EA</th>
+              <th>Symbol</th>
+              <th>Side</th>
+              <th class="text-right">Lots</th>
+              <th class="text-right">Open &rarr; Close</th>
+              <th class="rounded-r-lg text-right">P&amp;L</th>
+            </tr>
+          </thead>
+          <tbody id="cdBody" data-testid="day-trades-body"></tbody>
+        </table>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-white/5 px-5 sm:px-6 py-3">
+        <span id="cdFooter" data-testid="day-trades-footer" class="text-[11px] text-slate-400 font-mono">—</span>
+        <span class="text-[10px] text-slate-600 font-mono">esc to close</span>
       </div>
     </div>
   </div>
