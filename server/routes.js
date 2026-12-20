@@ -346,20 +346,40 @@ function magicsForEA(name) {
     return [...new Set(magics)];
 }
 
+// Header filters can arrive as repeated params (?ea=A&ea=B), a single value (?ea=A), or "all".
+function queryFilterValues(raw) {
+    const list = Array.isArray(raw) ? raw.flat(Infinity) : [raw];
+    return [...new Set(list
+        .filter((v) => v !== undefined && v !== null)
+        .map((v) => String(v).trim())
+        .filter((v) => v.length > 0))];
+}
+function requestedFilterValues(raw) {
+    const values = queryFilterValues(raw);
+    return values.includes('all') ? [] : values;
+}
+function magicsForEAs(names) {
+    return [...new Set(names.flatMap((name) => magicsForEA(name)))];
+}
+
 // Builds the WHERE fragment that enforces profile/share scope + account/EA filters
 function scopeFilter(req, { acc = 'account_number', magic = 'magic_number', date = null, useAccount = true, useEA = true } = {}) {
     const params = [];
     let sql = '';
-    const { account, ea } = req.query;
+    const accounts = requestedFilterValues(req.query.account);
+    const eas = requestedFilterValues(req.query.ea);
     const allowed = req.scope.accounts;
 
-    if (useAccount && account && account !== 'all') {
-        if (allowed && !allowed.includes(String(account))) sql += ' AND 0';
-        else { sql += ` AND ${acc} = ?`; params.push(String(account)); }
-    } else if (allowed) {
-        sql += inList(acc, allowed, params);
+    if (useAccount) {
+        if (accounts.length) {
+            const allowedSet = allowed ? new Set(allowed.map(String)) : null;
+            const wanted = allowedSet ? accounts.filter((a) => allowedSet.has(a)) : accounts;
+            sql += inList(acc, wanted, params);
+        } else if (allowed) {
+            sql += inList(acc, allowed.map(String), params);
+        }
     }
-    if (useEA && ea && ea !== 'all') sql += inList(magic, magicsForEA(String(ea)), params);
+    if (useEA && eas.length) sql += inList(magic, magicsForEAs(eas), params);
     if (date && req.scope.minDate) { sql += ` AND ${DAY(date)} >= ?`; params.push(req.scope.minDate); }
     return { sql, params };
 }
@@ -529,9 +549,9 @@ router.get('/eas', (req, res) => {
         openRows.forEach((row) => { const g = group(row.magic_number); g.open_pnl += row.open_pnl; g.open_count += row.open_count; });
         pendRows.forEach((row) => { group(row.magic_number).pending_count += row.c; });
 
-        // A single EA selected in the header stays visible even when it has no trades in this period
-        const wantedEA = req.query.ea && req.query.ea !== 'all' ? String(req.query.ea) : null;
-        if (wantedEA && !groups[wantedEA]) {
+        // Selected EAs stay visible even when they have no trades in this period
+        for (const wantedEA of requestedFilterValues(req.query.ea)) {
+            if (groups[wantedEA]) continue;
             const magics = magicsForEA(wantedEA);
             const stored = magics.map((m) => reg[m] && reg[m].color).filter((c) => c && c !== '#3b82f6')[0];
             groups[wantedEA] = {
@@ -565,7 +585,7 @@ const TRADES_PAGE_DEFAULT = 100;
 
 router.get('/ea-trades', (req, res) => {
     try {
-        const ea = String(req.query.ea || '').trim();
+        const ea = requestedFilterValues(req.query.ea)[0] || '';
         if (!ea) return res.status(400).json({ success: false, error: 'Missing EA name' });
 
         // Every magic number that belongs to this EA (merged EAs share a name)
@@ -806,7 +826,10 @@ function summary(k) {
 }
 
 function ddWalk(req, magics = null, withCurve = false) {
-    if (!magics && req.query.ea && req.query.ea !== 'all') magics = magicsForEA(String(req.query.ea));
+    if (!magics) {
+        const requestedEAs = requestedFilterValues(req.query.ea);
+        if (requestedEAs.length) magics = magicsForEAs(requestedEAs);
+    }
     const accs = involvedAccounts(req, magics);
     const netAll = {};
     db.prepare('SELECT account_number, COALESCE(SUM(net_profit), 0) AS s FROM trades GROUP BY account_number').all()

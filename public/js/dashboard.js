@@ -12,8 +12,13 @@ const isShare = () => !!SHARE_TOKEN;
 let session = null;
 let profiles = [];
 let currentProfile = isShare() ? 'all' : (localStorage.getItem(PROFILE_KEY) || 'all');
-let currentAccount = 'all';
-let currentEA = 'all';
+// The header filters are multi-select. An empty selection means "All".
+let selectedAccounts = [];
+let selectedEAs = [];
+let accountOptions = [];
+let eaOptions = [];
+let accountOptionsSignature = null;
+let eaOptionsSignature = null;
 
 const todayInit = new Date();
 let currentFrom = `${todayInit.getFullYear()}-${String(todayInit.getMonth() + 1).padStart(2, '0')}-01`;
@@ -205,11 +210,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   initModal();
   initTradesModal();
   initDayTradesModal();
-  $('accountFilter').addEventListener('change', (e) => { currentAccount = e.target.value; refreshDashboard(); });
-  $('eaFilter').addEventListener('change', (e) => { currentEA = e.target.value; refreshDashboard(); });
+  initMultiSelectFilters();
   $('profileFilter').addEventListener('change', (e) => {
     currentProfile = e.target.value; localStorage.setItem(PROFILE_KEY, currentProfile);
-    currentAccount = 'all'; currentEA = 'all'; refreshDashboard();
+    selectedAccounts = []; selectedEAs = [];
+    accountOptions = []; eaOptions = [];
+    accountOptionsSignature = null; eaOptionsSignature = null;
+    renderAccountFilter(); renderEAFilter();
+    refreshDashboard();
   });
   $('refreshBtn').addEventListener('click', () => refreshDashboard(true));
   $('eaNamesBtn').addEventListener('click', () => openEANames());
@@ -252,8 +260,13 @@ function initRangeFilter() {
 }
 
 let refreshing = false;
+let refreshQueued = false;
+let queuedSpin = false;
 async function refreshDashboard(spin = false) {
-  if (document.body.classList.contains('locked') || refreshing) return;
+  if (document.body.classList.contains('locked')) return;
+  // A filter can change while the 5-second poll is still in flight. Remember the
+  // change and run one more cycle with the new selection instead of dropping it.
+  if (refreshing) { refreshQueued = true; queuedSpin = queuedSpin || spin; return; }
   refreshing = true;
   if (spin) { const ic = $('refreshIcon'); ic.classList.add('spin-once'); setTimeout(() => ic.classList.remove('spin-once'), 700); }
   try {
@@ -272,15 +285,39 @@ async function refreshDashboard(spin = false) {
     }
     lucide.createIcons();
     firstLoad = false;
-  } finally { refreshing = false; }
+  } finally {
+    refreshing = false;
+    if (refreshQueued) {
+      const again = queuedSpin;
+      refreshQueued = false; queuedSpin = false;
+      refreshDashboard(again);
+    }
+  }
 }
 
-const filterQS = () => `account=${encodeURIComponent(currentAccount)}&ea=${encodeURIComponent(currentEA)}`;
+// Repeated query parameters keep commas and other punctuation inside EA names intact:
+// ?account=1001&account=1002&ea=Gold%20Sniper&ea=Grid%20Master
+function addMultiFilter(params, name, values) {
+  const clean = [...new Set((values || []).map(String).filter((v) => v && v !== 'all'))];
+  if (!clean.length) params.append(name, 'all');
+  else clean.forEach((v) => params.append(name, v));
+}
+function filterParams({ includeEA = true } = {}) {
+  const params = new URLSearchParams();
+  addMultiFilter(params, 'account', selectedAccounts);
+  if (includeEA) addMultiFilter(params, 'ea', selectedEAs);
+  return params;
+}
+const filterQS = () => filterParams().toString();
 
 // Human-readable summary of the range/account/EA the EA sections are currently using
 function eaScopeLabel() {
-  const acc = currentAccount === 'all' ? 'All accounts' : `Account #${currentAccount}`;
-  return `${tmPeriodLabel()} • ${acc}${currentEA === 'all' ? '' : ' • ' + currentEA}`;
+  const acc = !selectedAccounts.length ? 'All accounts'
+    : selectedAccounts.length === 1 ? `Account #${selectedAccounts[0]}`
+    : `${selectedAccounts.length} accounts`;
+  let label = `${tmPeriodLabel()} • ${acc}`;
+  if (selectedEAs.length) label += selectedEAs.length === 1 ? ` • ${selectedEAs[0]}` : ` • ${selectedEAs.length} EAs`;
+  return label;
 }
 
 // 1. OVERVIEW
@@ -321,21 +358,20 @@ async function fetchOverview() {
   renderDonut(d.wins, d.losses);
 }
 
-// 2. ACCOUNTS (+ filter dropdown)
+// 2. ACCOUNTS (+ checkbox filter, account cards, hero count)
 async function fetchAccountsList() {
   const d = await api('/accounts');
   if (!d) return;
-  const sel = $('accountFilter');
-  sel.innerHTML = '<option value="all">All Accounts</option>';
-  d.accounts.forEach((a) => {
-    const o = document.createElement('option'); o.value = a.account_number;
-    o.textContent = `${a.account_name || a.broker} • #${a.account_number}`;
-    if (String(o.value) === String(currentAccount)) o.selected = true;
-    sel.appendChild(o);
-  });
-  if (currentAccount !== 'all' && !d.accounts.some((a) => String(a.account_number) === String(currentAccount))) { currentAccount = 'all'; sel.value = 'all'; }
+  const accounts = d.accounts || [];
+  accountOptions = accounts;
+  const available = new Set(accounts.map((a) => String(a.account_number)));
+  const before = selectedAccounts.join('\u0000');
+  selectedAccounts = selectedAccounts.filter((v) => available.has(String(v)));
+  if (before !== selectedAccounts.join('\u0000')) refreshQueued = true;
+  renderAccountFilter();
 
-  const shown = currentAccount === 'all' ? d.accounts : d.accounts.filter((a) => String(a.account_number) === String(currentAccount));
+  const chosen = new Set(selectedAccounts.map(String));
+  const shown = selectedAccounts.length ? accounts.filter((a) => chosen.has(String(a.account_number))) : accounts;
   const grid = $('accountsGrid');
   if (!shown.length) { grid.innerHTML = '<div class="col-span-2 text-center py-6 text-slate-500 text-sm">No MT5 terminals connected in this view</div>'; return; }
   grid.innerHTML = shown.map((acc) => {
@@ -348,32 +384,174 @@ async function fetchAccountsList() {
   }).join('');
 }
 
-// 3. EA LIST (+ filter dropdown + bar chart + leaderboard) — EAs are grouped by name
+function renderAccountFilter() {
+  const options = accountOptions;
+  const sig = JSON.stringify(options.map((a) => [String(a.account_number), a.account_name || '', a.broker || '']));
+  if (sig !== accountOptionsSignature) {
+    accountOptionsSignature = sig;
+    $('accountOptions').innerHTML = options.map((a) => `
+      <label class="multi-option" data-testid="account-filter-option-${esc(a.account_number)}">
+        <input type="checkbox" value="${esc(a.account_number)}" data-account-value />
+        <span class="multi-option-main">
+          <span class="multi-option-name">${esc(a.account_name || `Account #${a.account_number}`)}</span>
+          <span class="multi-option-meta">${[a.broker, `#${a.account_number}`].filter(Boolean).map(esc).join(' • ')}</span>
+        </span>
+      </label>`).join('') || '<div class="multi-empty">No accounts available in this view</div>';
+  }
+
+  const allActive = selectedAccounts.length === 0;
+  const chosen = new Set(selectedAccounts.map(String));
+  const everyChosen = options.length > 0 && options.every((a) => chosen.has(String(a.account_number)));
+  const master = $('accountSelectAll');
+  master.checked = allActive || everyChosen;
+  master.disabled = !options.length;
+  $('accountOptions').querySelectorAll('input[data-account-value]').forEach((cb) => {
+    cb.checked = !allActive && chosen.has(cb.value);
+  });
+
+  const count = selectedAccounts.length;
+  $('accountFilterLabel').textContent = allActive ? 'All Accounts' : `${count} Account${count === 1 ? '' : 's'}`;
+  $('accountFilter').title = allActive
+    ? 'Showing all accounts — open to tick specific accounts'
+    : `${count} account${count === 1 ? '' : 's'} selected: ${selectedAccounts.map((n) => '#' + n).join(', ')}`;
+}
+
+// 3. EA LIST (+ checkbox filter + bar chart + leaderboard) — EAs are grouped by name
 async function fetchEAList() {
-  const dp = dateParams();
   // The account filter is applied server-side; the EA filter is applied below so the
-  // dropdown keeps listing every EA of the selected account.
-  const d = await api('/eas?' + [`account=${encodeURIComponent(currentAccount)}`, ...dp].join('&'));
+  // checkbox list keeps listing every EA available in the selected accounts and range.
+  const listQS = filterParams({ includeEA: false });
+  if (currentFrom) listQS.set('from', currentFrom);
+  if (currentTo) listQS.set('to', currentTo);
+  const d = await api('/eas?' + listQS.toString());
   if (!d) return;
-  const all = d.eas;
+  const all = d.eas || [];
+  // Keep a previously ticked EA visible even if the current accounts/date range have no
+  // row for it, so the user can see why the dashboard is empty and untick it there.
+  const merged = all.slice();
+  selectedEAs.forEach((name) => {
+    if (!merged.some((e) => e.ea_name === name)) merged.push({ ea_name: name, color: '#64748b', magic_numbers: [], missing: true });
+  });
+  eaOptions = merged;
+  renderEAFilter();
+
   const scopeEl = $('eaChartScope');
   if (scopeEl) scopeEl.textContent = eaScopeLabel();
-  const sel = $('eaFilter');
-  sel.innerHTML = '<option value="all">All EAs</option>';
-  all.forEach((e) => {
-    const o = document.createElement('option'); o.value = e.ea_name;
-    o.textContent = e.magic_numbers.length > 1 ? `${e.ea_name} (${e.magic_numbers.length} magics)` : e.ea_name;
-    if (o.value === currentEA) o.selected = true;
-    sel.appendChild(o);
-  });
-  if (currentEA !== 'all' && !all.some((e) => e.ea_name === currentEA)) {
-    const o = document.createElement('option'); o.value = currentEA; o.textContent = currentEA; o.selected = true; sel.appendChild(o);
-  }
   $('eaNameOptions').innerHTML = all.map((e) => `<option value="${esc(e.ea_name)}"></option>`).join('');
-  const shown = currentEA === 'all' ? all : all.filter((e) => e.ea_name === currentEA);
+  const chosen = new Set(selectedEAs);
+  const shown = selectedEAs.length ? all.filter((e) => chosen.has(e.ea_name)) : all;
   updateHero('heroEAs', shown.length);
   renderBars(shown);
   renderLeaderboard(shown);
+}
+
+function renderEAFilter() {
+  const options = eaOptions.slice().sort((a, b) => a.ea_name.localeCompare(b.ea_name));
+  const sig = JSON.stringify(options.map((e) => [e.ea_name, !!e.missing, (e.magic_numbers || []).length, e.color || '']));
+  if (sig !== eaOptionsSignature) {
+    eaOptionsSignature = sig;
+    $('eaOptions').innerHTML = options.map((e) => {
+      const magics = Array.isArray(e.magic_numbers) ? e.magic_numbers : [];
+      const meta = e.missing ? 'No data in this account / date selection'
+        : magics.length > 1 ? `${magics.length} magic numbers merged`
+        : magics.length ? `Magic #${magics[0]}`
+        : 'No closed trades in this date range';
+      return `<label class="multi-option" data-testid="ea-filter-option-${esc(e.ea_name)}">
+        <input type="checkbox" value="${esc(e.ea_name)}" data-ea-value />
+        <span class="multi-option-dot" style="background:${esc(e.color || '#818cf8')}"></span>
+        <span class="multi-option-main">
+          <span class="multi-option-name">${esc(e.ea_name)}</span>
+          <span class="multi-option-meta">${esc(meta)}</span>
+        </span>
+      </label>`;
+    }).join('') || '<div class="multi-empty">No EAs available in this view</div>';
+  }
+
+  const allActive = selectedEAs.length === 0;
+  const chosen = new Set(selectedEAs);
+  const everyChosen = options.length > 0 && options.every((e) => chosen.has(e.ea_name));
+  const master = $('eaSelectAll');
+  master.checked = allActive || everyChosen;
+  master.disabled = !options.length;
+  $('eaOptions').querySelectorAll('input[data-ea-value]').forEach((cb) => {
+    cb.checked = !allActive && chosen.has(cb.value);
+  });
+
+  const count = selectedEAs.length;
+  $('eaFilterLabel').textContent = allActive ? 'All EAs' : `${count} EA${count === 1 ? '' : 's'}`;
+  $('eaFilter').title = allActive
+    ? 'Showing all EAs — open to tick specific EAs'
+    : `${count} EA${count === 1 ? '' : 's'} selected: ${selectedEAs.join(', ')}`;
+}
+
+function initMultiSelectFilters() {
+  const groups = [
+    { root: $('accountFilterGroup'), button: $('accountFilter'), menu: $('accountFilterMenu'), align: 'right' },
+    { root: $('eaFilterGroup'), button: $('eaFilter'), menu: $('eaFilterMenu'), align: 'left' }
+  ];
+  const closeMenus = (except = null) => groups.forEach((g) => {
+    if (g.root === except) return;
+    g.root.classList.remove('is-open'); g.menu.hidden = true; g.button.setAttribute('aria-expanded', 'false');
+  });
+  const openMenu = (g) => {
+    closeMenus(g.root);
+    g.root.classList.add('is-open'); g.menu.hidden = false; g.button.setAttribute('aria-expanded', 'true');
+    // Keep the panel inside the viewport even when its trigger sits near the right edge.
+    const rect = g.root.getBoundingClientRect();
+    const width = g.menu.getBoundingClientRect().width;
+    const margin = 12;
+    // Account opens leftwards, EA opens rightwards, so the panels stay clear of each other.
+    const preferred = g.align === 'right' ? rect.right - width : rect.left;
+    const left = Math.max(margin, Math.min(preferred, window.innerWidth - margin - width));
+    g.menu.style.left = `${left - rect.left}px`;
+  };
+
+  groups.forEach((g) => g.button.addEventListener('click', () => {
+    if (g.menu.hidden) openMenu(g); else closeMenus();
+  }));
+  document.addEventListener('click', (e) => { if (!e.target.closest('.multi-select')) closeMenus(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const active = groups.find((g) => !g.menu.hidden);
+    if (active) { closeMenus(); active.button.focus(); }
+  });
+  window.addEventListener('resize', () => closeMenus());
+
+  $('accountFilterMenu').addEventListener('change', (e) => {
+    const t = e.target;
+    let changed = false;
+    if (t.id === 'accountSelectAll') {
+      // Clicking the ticked "All Accounts" row resets to the implicit-all state. That
+      // also makes future accounts visible when every current account was ticked by hand.
+      if (selectedAccounts.length) { selectedAccounts = []; changed = true; }
+    } else if (t.matches('input[data-account-value]')) {
+      if (t.checked) {
+        if (!selectedAccounts.length) { selectedAccounts = [t.value]; changed = true; }
+        else if (!selectedAccounts.includes(t.value)) { selectedAccounts = [...selectedAccounts, t.value]; changed = true; }
+      } else if (selectedAccounts.includes(t.value)) {
+        selectedAccounts = selectedAccounts.filter((v) => v !== t.value); changed = true;
+      }
+    }
+    renderAccountFilter();
+    if (changed) refreshDashboard();
+  });
+
+  $('eaFilterMenu').addEventListener('change', (e) => {
+    const t = e.target;
+    let changed = false;
+    if (t.id === 'eaSelectAll') {
+      if (selectedEAs.length) { selectedEAs = []; changed = true; }
+    } else if (t.matches('input[data-ea-value]')) {
+      if (t.checked) {
+        if (!selectedEAs.length) { selectedEAs = [t.value]; changed = true; }
+        else if (!selectedEAs.includes(t.value)) { selectedEAs = [...selectedEAs, t.value]; changed = true; }
+      } else if (selectedEAs.includes(t.value)) {
+        selectedEAs = selectedEAs.filter((v) => v !== t.value); changed = true;
+      }
+    }
+    renderEAFilter();
+    if (changed) refreshDashboard();
+  });
 }
 
 function renderBars(eas) {
@@ -1066,9 +1244,16 @@ function tmPeriodLabel() {
   if (currentTo) return `Until ${fmtDayLabel(currentTo)}`;
   return 'All time';
 }
-const filterSignature = () => [currentProfile, currentAccount, currentEA, currentFrom || '', currentTo || ''].join('|');
+const filterSignature = () => JSON.stringify([
+  currentProfile, selectedAccounts.slice().sort(), selectedEAs.slice().sort(), currentFrom || '', currentTo || ''
+]);
 function tmQuery(ea, offset) {
-  return `/ea-trades?ea=${encodeURIComponent(ea)}&account=${encodeURIComponent(currentAccount)}&limit=${TM_PAGE}&offset=${offset}${dateParams().length ? '&' + dateParams().join('&') : ''}`;
+  // The popup belongs to one specific EA, so only the multi-account filter is forwarded.
+  const params = filterParams({ includeEA: false });
+  params.set('ea', ea); params.set('limit', TM_PAGE); params.set('offset', offset);
+  if (currentFrom) params.set('from', currentFrom);
+  if (currentTo) params.set('to', currentTo);
+  return '/ea-trades?' + params.toString();
 }
 
 function initTradesModal() {

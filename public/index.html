@@ -92,13 +92,37 @@
           <select id="profileFilter" data-testid="profile-switcher"><option value="all">All Profiles</option></select>
           <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400 caret"></i>
         </div>
-        <div class="select-wrap"><i data-lucide="globe" class="w-4 h-4 text-cyan-400 sw-lead"></i>
-          <select id="accountFilter" data-testid="account-filter"><option value="all">All Accounts</option></select>
-          <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400 caret"></i>
+        <div class="multi-select" id="accountFilterGroup">
+          <button type="button" id="accountFilter" class="multi-select-trigger" data-testid="account-filter" aria-haspopup="true" aria-expanded="false" aria-controls="accountFilterMenu" title="Filter by account">
+            <i data-lucide="globe" class="w-4 h-4 text-cyan-400 shrink-0"></i>
+            <span id="accountFilterLabel" class="ms-label">All Accounts</span>
+            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400 shrink-0 ms-caret"></i>
+          </button>
+          <div id="accountFilterMenu" class="multi-select-menu" role="group" aria-label="Filter by account" hidden>
+            <div class="multi-menu-head"><span class="multi-menu-title">Accounts</span><span class="multi-menu-hint">Tick one or more</span></div>
+            <label class="multi-option multi-option-all" title="Show every account">
+              <input type="checkbox" id="accountSelectAll" data-testid="account-select-all" />
+              <span>All Accounts</span>
+            </label>
+            <div class="multi-divider"></div>
+            <div id="accountOptions" class="multi-options"></div>
+          </div>
         </div>
-        <div class="select-wrap"><i data-lucide="zap" class="w-4 h-4 text-violet-400 sw-lead"></i>
-          <select id="eaFilter" data-testid="ea-filter"><option value="all">All EAs</option></select>
-          <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400 caret"></i>
+        <div class="multi-select" id="eaFilterGroup">
+          <button type="button" id="eaFilter" class="multi-select-trigger" data-testid="ea-filter" aria-haspopup="true" aria-expanded="false" aria-controls="eaFilterMenu" title="Filter by EA">
+            <i data-lucide="zap" class="w-4 h-4 text-violet-400 shrink-0"></i>
+            <span id="eaFilterLabel" class="ms-label">All EAs</span>
+            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400 shrink-0 ms-caret"></i>
+          </button>
+          <div id="eaFilterMenu" class="multi-select-menu" role="group" aria-label="Filter by EA" hidden>
+            <div class="multi-menu-head"><span class="multi-menu-title">Expert Advisors</span><span class="multi-menu-hint">Tick one or more</span></div>
+            <label class="multi-option multi-option-all" title="Show every EA">
+              <input type="checkbox" id="eaSelectAll" data-testid="ea-select-all" />
+              <span>All EAs</span>
+            </label>
+            <div class="multi-divider"></div>
+            <div id="eaOptions" class="multi-options"></div>
+          </div>
         </div>
         <div class="select-wrap"><i data-lucide="calendar-clock" class="w-4 h-4 text-emerald-400 sw-lead"></i>
           <select id="rangeFilter" data-testid="range-filter">
