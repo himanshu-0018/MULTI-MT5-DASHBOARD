@@ -21,7 +21,7 @@
 //  uses the names to replace placeholder "EA #<magic>" labels.
 //+------------------------------------------------------------------+
 #property copyright "Slippage Inspector"
-#property version   "2.14"
+#property version   "2.15"
 #property description "Whole-trade slippage inspector: full-chart panel, expert list on the left,"
 #property description "one row per trade with the combined entry+exit execution slippage,"
 #property description "merged by EA name and optionally shared with the MT5 dashboard."
@@ -396,6 +396,25 @@ string InstanceBaseName(const string raw)
    return s;
 }
 
+// Position of the second word-separating space, or -1 for one/two-word names.
+int FamilyPrefixPos(const string name)
+{
+   int n = StringLen(name), spaces = 0;
+   for(int i = 0; i < n; i++)
+      if(StringGetCharacter(name, i) == 32)
+      {
+         spaces++;
+         if(spaces == 2) return i;
+      }
+   return -1;
+}
+
+string FamilyPrefix2(const string name)
+{
+   int p = FamilyPrefixPos(name);
+   return(p < 0) ? name : StringSubstr(name, 0, p);
+}
+
 string CleanComment(const string raw)
 {
    string s = raw;
@@ -680,6 +699,84 @@ void MergeAutoInstanceGroups()
       {
          if(j == keep || g_groups[j].comment == "") continue;
          string candidate = InstanceBaseName(g_groups[j].comment);
+         if(NameKey(candidate) != wanted) continue;
+         keep = MergeGroups(keep, j);
+      }
+   }
+
+   // Second adaptive layer: one EA can also have descriptive variants that share a
+   // multi-word family prefix, e.g. "Kong BTC Daily Breakout Sell", "Kong BTC M15
+   // Breakout Buy". Group names with the same first two words when at least one has
+   // additional words. Exact two-word names anchor the display spelling; a lone
+   // multi-word name is never shortened.
+   string ftargets[];
+   ArrayResize(ftargets, 0);
+   for(int i = 0; i < ArraySize(g_groups); i++)
+   {
+      if(g_groups[i].comment == "") continue;
+      string prefix = FamilyPrefix2(g_groups[i].comment);
+      string prefixKey = NameKey(prefix);
+      bool listed = false;
+      for(int k = 0; k < ArraySize(ftargets); k++)
+         if(ftargets[k] == prefixKey) { listed = true; break; }
+      if(listed) continue;
+
+      int members = 0;
+      bool hasVariant = false;
+      for(int j = 0; j < ArraySize(g_groups); j++)
+      {
+         if(g_groups[j].comment == "") continue;
+         if(NameKey(FamilyPrefix2(g_groups[j].comment)) != prefixKey) continue;
+         members++;
+         if(FamilyPrefixPos(g_groups[j].comment) >= 0) hasVariant = true;
+      }
+      if(members >= 2 && hasVariant)
+      {
+         int t = ArraySize(ftargets);
+         ArrayResize(ftargets, t + 1);
+         ftargets[t] = prefixKey;
+      }
+   }
+
+   for(int t = 0; t < ArraySize(ftargets); t++)
+   {
+      string wanted = ftargets[t];
+      int keep = -1;
+      string canonical = "";
+
+      for(int i = 0; i < ArraySize(g_groups); i++)
+      {
+         if(g_groups[i].comment != "" && FamilyPrefixPos(g_groups[i].comment) < 0 &&
+            NameKey(g_groups[i].comment) == wanted)
+         {
+            keep = i;
+            canonical = g_groups[i].comment;
+            break;
+         }
+      }
+      if(keep < 0)
+      {
+         for(int i = 0; i < ArraySize(g_groups); i++)
+         {
+            if(g_groups[i].comment == "") continue;
+            string candidate = FamilyPrefix2(g_groups[i].comment);
+            if(NameKey(candidate) == wanted)
+            {
+               keep = i;
+               canonical = candidate;
+               break;
+            }
+         }
+      }
+      if(keep < 0) continue;
+
+      g_groups[keep].comment = canonical;
+      g_groups[keep].key = NameKey(canonical);
+
+      for(int j = ArraySize(g_groups) - 1; j >= 0; j--)
+      {
+         if(j == keep || g_groups[j].comment == "") continue;
+         string candidate = FamilyPrefix2(g_groups[j].comment);
          if(NameKey(candidate) != wanted) continue;
          keep = MergeGroups(keep, j);
       }

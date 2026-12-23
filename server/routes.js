@@ -73,6 +73,34 @@ function canonicalEaNameMap(rawNames) {
         if (canonical.length < 2) continue;
         for (const member of members) canonicalByRaw.set(member.key, canonical);
     }
+
+    // Second layer: variants from one EA may differ by descriptive words rather than
+    // a trailing code ("Kong BTC Daily Breakout Sell" / "Kong BTC M15 Breakout Buy").
+    // Group names that share the first two words, requiring at least one longer
+    // variant. Exact two-word names act as anchors. Lone multi-word names never change.
+    const normalized = new Map();
+    for (const entry of entries.values()) {
+        const name = canonicalByRaw.get(entry.key);
+        const key = name.toLowerCase();
+        if (!normalized.has(key)) normalized.set(key, { name, tokens: name.split(' '), rawKeys: new Set() });
+        normalized.get(key).rawKeys.add(entry.key);
+    }
+    const families = new Map();
+    for (const item of normalized.values()) {
+        if (item.tokens.length < 2) continue;
+        const familyKey = item.tokens.slice(0, 2).join(' ').toLowerCase();
+        if (!families.has(familyKey)) families.set(familyKey, []);
+        families.get(familyKey).push(item);
+    }
+    for (const [familyKey, members] of families) {
+        const variants = members.filter((m) => m.tokens.length > 2);
+        if (!variants.length || members.length < 2) continue;
+        const anchor = members.find((m) => m.tokens.length === 2 && m.name.toLowerCase() === familyKey);
+        const chosen = anchor || variants.slice().sort((a, b) => a.name.length - b.name.length || a.name.localeCompare(b.name))[0];
+        const canonical = anchor ? anchor.name : chosen.tokens.slice(0, 2).join(' ');
+        if (canonical.length < 2) continue;
+        for (const member of members) for (const rawKey of member.rawKeys) canonicalByRaw.set(rawKey, canonical);
+    }
     return canonicalByRaw;
 }
 
