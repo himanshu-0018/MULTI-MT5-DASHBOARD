@@ -14,16 +14,16 @@
 //     TICK - last quote before the order hit the server (estimate)
 //     BAR  - M1 bar open when no tick is available  (rough estimate)
 //
-//  Experts are grouped by their detected EA name, not by magic number: several
-//  magics used by the same EA are shown once with all magics and trades merged.
-//  The optional dashboard sync sends whole-trade slippage only. EA names on the
-//  dashboard are assigned manually by the user and are never uploaded or changed.
+//  Experts are grouped by the manual names saved on the MT5 dashboard. Several
+//  magic numbers given the same manual name are shown as one EA with all trades
+//  merged. Unnamed magics stay separate. The Inspector only reads the dashboard
+//  directory; it never names, renames or uploads EA names.
 //+------------------------------------------------------------------+
 #property copyright "Slippage Inspector"
-#property version   "2.16"
+#property version   "2.17"
 #property description "Whole-trade slippage inspector: full-chart panel, expert list on the left,"
 #property description "one row per trade with the combined entry+exit execution slippage,"
-#property description "merged by EA name and optionally shared with the MT5 dashboard."
+#property description "grouped by your manual dashboard names, with slippage optionally shared to the dashboard."
 
 //--- inputs
 input group "History"
@@ -34,9 +34,12 @@ input bool InpUseBarFallback  = true;    // Fall back to M1 bar when ticks are m
 
 //--- dashboard sharing
 input group "Dashboard sync"
-input bool   InpSyncDashboard   = true;  // Share slippage and EA names with dashboard
+input bool   InpSyncDashboard   = true;  // Share slippage with dashboard
 input string InpSlippageSyncUrl = "https://multi-mt5-dashboard-production.up.railway.app/api/slippage/sync"; // Slippage sync URL
 input int    InpSyncIntervalSec = 15;    // Upload interval (seconds)
+input bool   InpUseDashboardNames = true; // Group EAs using my manual dashboard names
+input string InpEaNamesUrl      = "https://multi-mt5-dashboard-production.up.railway.app/api/ea-directory"; // Manual EA names URL
+input int    InpNamesRefreshSec = 15;    // Re-read manual EA names every (seconds)
 
 //--- layout
 #define PFX         "SLP_"
@@ -217,6 +220,11 @@ string   g_money = "$";
 string   g_synced_keys[];
 datetime g_last_dash_sync = 0;
 string   g_dash_status    = "Dashboard: waiting";
+long     g_manual_magics[];
+string   g_manual_names[];
+string   g_manual_sig     = "";
+datetime g_last_names_fetch = 0;
+string   g_names_status   = "Manual names: waiting";
 
 //+------------------------------------------------------------------+
 //| Small helpers                                                    |
@@ -285,135 +293,6 @@ string CleanEaLabel(const string raw)
    return s;
 }
 
-bool InstanceSeparator(const ushort ch)
-{
-   return(ch == 32 || ch == 46 || ch == 95 || ch == 35 || ch == 45 || ch == 58); // space . _ # - :
-}
-
-void TrimInstanceSeparators(string &s)
-{
-   StringTrimRight(s);
-   while(StringLen(s) > 0)
-   {
-      int last = StringLen(s) - 1;
-      if(!InstanceSeparator(StringGetCharacter(s, last))) break;
-      s = StringSubstr(s, 0, last);
-      StringTrimRight(s);
-   }
-}
-
-bool IsInstanceToken(const string token)
-{
-   int n = StringLen(token);
-   if(n < 1 || n > 24) return false;
-   string low = token;
-   StringToLower(low);
-   bool hasDigit = false;
-   for(int i = 0; i < n; i++)
-   {
-      ushort ch = StringGetCharacter(low, i);
-      if(ch >= 48 && ch <= 57) { hasDigit = true; continue; }
-      if((ch >= 97 && ch <= 122) || ch == 32 || ch == 46 || ch == 45 || ch == 95 || ch == 35) continue;
-      return false;
-   }
-   return hasDigit;
-}
-
-// Candidate base after removing one trailing instance-style token that contains a
-// digit: "Foo L1", "Foo S26", "Foo (Run 2)", "Foo_v3", "Foo2". This is only a
-// candidate. MergeAutoInstanceGroups() acts on it only when multiple names agree.
-string InstanceBaseName(const string raw)
-{
-   string s = CleanEaLabel(raw);
-   int n = StringLen(s);
-   if(n < 4) return s;
-   string low = s;
-   StringToLower(low);
-
-   ushort last = StringGetCharacter(low, n - 1);
-   if(last == 41 || last == 93) // ')' or ']'
-   {
-      ushort opening = (last == 41) ? 40 : 91;
-      int op = n - 2;
-      while(op >= 0 && StringGetCharacter(low, op) != opening) op--;
-      if(op > 0)
-      {
-         string token = StringSubstr(s, op + 1, n - op - 2);
-         if(IsInstanceToken(token))
-         {
-            string base = StringSubstr(s, 0, op);
-            TrimInstanceSeparators(base);
-            if(StringLen(base) >= 2) return base;
-         }
-      }
-      return s;
-   }
-
-   int p = n - 1;
-   bool hasDigit = false;
-   while(p >= 0)
-   {
-      ushort ch = StringGetCharacter(low, p);
-      if((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 46 || ch == 35)
-      {
-         if(ch >= 48 && ch <= 57) hasDigit = true;
-         p--;
-      }
-      else break;
-   }
-   if(!hasDigit) return s;
-
-   int q = p;
-   while(q >= 0 && InstanceSeparator(StringGetCharacter(low, q))) q--;
-   if(q < p)
-   {
-      string base = StringSubstr(s, 0, q + 1);
-      TrimInstanceSeparators(base);
-      if(StringLen(base) >= 2) return base;
-      return s;
-   }
-
-   // Directly attached numeric suffix only: "MyEA2" -> candidate "MyEA".
-   q = n - 1;
-   bool attachedDigits = false;
-   while(q >= 0)
-   {
-      ushort ch = StringGetCharacter(low, q);
-      if((ch >= 48 && ch <= 57) || ch == 46)
-      {
-         if(ch >= 48 && ch <= 57) attachedDigits = true;
-         q--;
-      }
-      else break;
-   }
-   if(attachedDigits)
-   {
-      string base = StringSubstr(s, 0, q + 1);
-      TrimInstanceSeparators(base);
-      if(StringLen(base) >= 2) return base;
-   }
-   return s;
-}
-
-// Position of the second word-separating space, or -1 for one/two-word names.
-int FamilyPrefixPos(const string name)
-{
-   int n = StringLen(name), spaces = 0;
-   for(int i = 0; i < n; i++)
-      if(StringGetCharacter(name, i) == 32)
-      {
-         spaces++;
-         if(spaces == 2) return i;
-      }
-   return -1;
-}
-
-string FamilyPrefix2(const string name)
-{
-   int p = FamilyPrefixPos(name);
-   return(p < 0) ? name : StringSubstr(name, 0, p);
-}
-
 string CleanComment(const string raw)
 {
    string s = raw;
@@ -437,6 +316,179 @@ string CleanComment(const string raw)
 }
 
 //+------------------------------------------------------------------+
+//| Manual dashboard name directory                                  |
+//+------------------------------------------------------------------+
+string ManualNameForMagic(const long magic)
+{
+   if(magic == 0) return "";
+   for(int i = 0; i < ArraySize(g_manual_magics); i++)
+      if(g_manual_magics[i] == magic) return g_manual_names[i];
+   return "";
+}
+
+int HexDigit(const ushort ch)
+{
+   if(ch >= 48 && ch <= 57) return (int)(ch - 48);
+   if(ch >= 65 && ch <= 70) return (int)(ch - 55);
+   if(ch >= 97 && ch <= 102) return (int)(ch - 87);
+   return -1;
+}
+
+string DecodeJsonString(const string text, const int quotePos, int &nextPos)
+{
+   string out = "";
+   nextPos = -1;
+   int n = StringLen(text);
+   if(quotePos < 0 || quotePos >= n || StringGetCharacter(text, quotePos) != 34) return out;
+   int i = quotePos + 1;
+   while(i < n)
+   {
+      ushort ch = StringGetCharacter(text, i);
+      if(ch == 34)
+      {
+         nextPos = i + 1;
+         return out;
+      }
+      if(ch == 92) // backslash
+      {
+         i++;
+         if(i >= n) break;
+         ushort esc = StringGetCharacter(text, i);
+         if(esc == 34 || esc == 92 || esc == 47) { out += ShortToString(esc); i++; }
+         else if(esc == 98)  { out += ShortToString(8);  i++; }
+         else if(esc == 102) { out += ShortToString(12); i++; }
+         else if(esc == 110) { out += ShortToString(10); i++; }
+         else if(esc == 114) { out += ShortToString(13); i++; }
+         else if(esc == 116) { out += ShortToString(9);  i++; }
+         else if(esc == 117) // \uXXXX
+         {
+            int code = 0;
+            bool ok = true;
+            for(int k = 1; k <= 4; k++)
+            {
+               if(i + k >= n) { ok = false; break; }
+               int d = HexDigit(StringGetCharacter(text, i + k));
+               if(d < 0) { ok = false; break; }
+               code = code * 16 + d;
+            }
+            if(ok) { out += ShortToString((ushort)code); i += 5; }
+            else   { out += ShortToString(esc); i++; }
+         }
+         else { out += ShortToString(esc); i++; }
+         continue;
+      }
+      out += ShortToString(ch);
+      i++;
+   }
+   return out;
+}
+
+bool ParseManualDirectory(const string json)
+{
+   long tmpMagics[];
+   string tmpNames[];
+   int p = StringFind(json, "\"names\":[");
+   if(p < 0) return false;
+   p += StringLen("\"names\":[");
+   int n = StringLen(json);
+   while(p < n)
+   {
+      while(p < n)
+      {
+         ushort c = StringGetCharacter(json, p);
+         if(c == 32 || c == 10 || c == 13 || c == 9 || c == 44) p++;
+         else break;
+      }
+      if(p >= n || StringGetCharacter(json, p) == 93) break; // ']'
+      int obj = StringFind(json, "{", p);
+      if(obj < 0) return false;
+      int mpos = StringFind(json, "\"magic_number\":", obj);
+      if(mpos < 0) return false;
+      int vp = mpos + StringLen("\"magic_number\":");
+      while(vp < n && StringGetCharacter(json, vp) == 32) vp++;
+      int start = vp;
+      while(vp < n)
+      {
+         ushort c = StringGetCharacter(json, vp);
+         if(c >= 48 && c <= 57) vp++;
+         else break;
+      }
+      if(vp == start) return false;
+      long magic = (long)StringToInteger(StringSubstr(json, start, vp - start));
+
+      int npos = StringFind(json, "\"ea_name\":", vp);
+      if(npos < 0) return false;
+      int qpos = npos + StringLen("\"ea_name\":");
+      while(qpos < n && StringGetCharacter(json, qpos) == 32) qpos++;
+      if(qpos >= n || StringGetCharacter(json, qpos) != 34) return false;
+      int next = -1;
+      string name = DecodeJsonString(json, qpos, next);
+      if(next < 0) return false;
+      int close = StringFind(json, "}", next);
+      if(close < 0) return false;
+      p = close + 1;
+
+      if(magic == 0 || name == "") continue;
+      int k = ArraySize(tmpMagics);
+      ArrayResize(tmpMagics, k + 1);
+      ArrayResize(tmpNames, k + 1);
+      tmpMagics[k] = magic;
+      tmpNames[k] = name;
+   }
+
+   int cnt = ArraySize(tmpMagics);
+   ArrayResize(g_manual_magics, cnt);
+   ArrayResize(g_manual_names, cnt);
+   for(int i = 0; i < cnt; i++)
+   {
+      g_manual_magics[i] = tmpMagics[i];
+      g_manual_names[i] = tmpNames[i];
+   }
+   return true;
+}
+
+// Returns true only when the manual directory changed, so the caller can rescan
+// and regroup immediately. A failed fetch keeps the last successfully read map.
+bool RefreshManualNames(const bool force)
+{
+   if(!InpUseDashboardNames || InpEaNamesUrl == "" || InpNamesRefreshSec <= 0) return false;
+   datetime now = TimeLocal();
+   if(!force && g_last_names_fetch > 0 && now - g_last_names_fetch < InpNamesRefreshSec) return false;
+   g_last_names_fetch = now;
+
+   char postData[];
+   char resultData[];
+   string resultHeaders = "";
+   ResetLastError();
+   int code = WebRequest("GET", InpEaNamesUrl, "", "", 5000, postData, 0, resultData, resultHeaders);
+   if(code != 200)
+   {
+      string msg = (code == -1)
+         ? "Manual names: WebRequest failed (" + IntegerToString(GetLastError()) + ") - allow this URL in MT5 Options"
+         : "Manual names: HTTP " + IntegerToString(code);
+      if(msg != g_names_status) { g_names_status = msg; Print("SlippageInspector: ", msg); }
+      return false;
+   }
+
+   string text = CharArrayToString(resultData, 0, WHOLE_ARRAY, CP_UTF8);
+   if(!ParseManualDirectory(text))
+   {
+      string msg = "Manual names: invalid directory response";
+      if(msg != g_names_status) { g_names_status = msg; Print("SlippageInspector: ", msg); }
+      return false;
+   }
+
+   string sig = "";
+   for(int i = 0; i < ArraySize(g_manual_magics); i++)
+      sig += IntegerToString(g_manual_magics[i]) + "=" + g_manual_names[i] + "|";
+   if(sig == g_manual_sig) return false;
+   g_manual_sig = sig;
+   g_names_status = "Manual names: loaded " + IntegerToString(ArraySize(g_manual_magics));
+   Print("SlippageInspector: ", g_names_status);
+   return true;
+}
+
+//+------------------------------------------------------------------+
 //| Groups                                                           |
 //+------------------------------------------------------------------+
 void ResetGroups()
@@ -450,7 +502,7 @@ string NameKey(const string cc)
 {
    string s = cc;
    StringToLower(s);
-   return "E:" + s;
+   return s;
 }
 
 void UpdateGroupMagicLabel(const int gi)
@@ -516,15 +568,6 @@ int FindGroupByMagic(const long magic)
    return -1;
 }
 
-int FindGroupByName(const string cc)
-{
-   if(cc == "") return -1;
-   string key = NameKey(cc);
-   for(int i = 0; i < ArraySize(g_groups); i++)
-      if(g_groups[i].key == key) return i;
-   return -1;
-}
-
 void AddMagicToGroup(const int gi, const long magic)
 {
    if(gi < 0 || gi >= ArraySize(g_groups) || magic == 0 || GroupHasMagic(gi, magic)) return;
@@ -534,252 +577,34 @@ void AddMagicToGroup(const int gi, const long magic)
    UpdateGroupMagicLabel(gi);
 }
 
-void RemoveGroupAt(const int idx)
-{
-   int n = ArraySize(g_groups);
-   if(idx < 0 || idx >= n) return;
-   for(int i = idx; i < n - 1; i++)
-   {
-      g_groups[i].key         = g_groups[i + 1].key;
-      g_groups[i].magic_label = g_groups[i + 1].magic_label;
-      g_groups[i].magic       = g_groups[i + 1].magic;
-      g_groups[i].magics      = g_groups[i + 1].magics;
-      g_groups[i].comment     = g_groups[i + 1].comment;
-      g_groups[i].count       = g_groups[i + 1].count;
-   }
-   ArrayResize(g_groups, n - 1);
-}
-
-// Moves every magic of "absorbed" into "keep" and removes the now-empty duplicate.
-int MergeGroups(const int keep, const int absorbed)
-{
-   if(keep == absorbed || keep < 0 || absorbed < 0 ||
-      keep >= ArraySize(g_groups) || absorbed >= ArraySize(g_groups)) return keep;
-   string raw = g_groups[absorbed].magics;
-   if(raw != "")
-   {
-      string parts[];
-      int n = StringSplit(raw, StringGetCharacter(",", 0), parts);
-      for(int i = 0; i < n; i++)
-      {
-         long magic = (long)StringToInteger(parts[i]);
-         if(magic != 0) AddMagicToGroup(keep, magic);
-      }
-   }
-   g_groups[keep].count += g_groups[absorbed].count;
-   RemoveGroupAt(absorbed);
-   return((absorbed < keep) ? keep - 1 : keep);
-}
-
-int EnsureNamedGroup(const int gi, const string cc)
-{
-   if(gi < 0 || cc == "") return gi;
-   if(g_groups[gi].comment != "") return gi;
-
-   int named = FindGroupByName(cc);
-   if(named >= 0 && named != gi) return MergeGroups(named, gi);
-
-   g_groups[gi].comment = cc;
-   g_groups[gi].key     = NameKey(cc);
-   return gi;
-}
-
-// One sidebar group per detected EA name. Every magic number seen for that EA is
-// attached to the same group; unnamed magics remain in their own "Magic #..." group.
+// Manual names from the dashboard are the ONLY grouping authority. All magics
+// with the same manually saved name share one group. Magics without a manual
+// name stay separate, using their trade comment only as a display label.
 int FindOrAddGroup(const long magic, const string cc)
 {
-   if(magic != 0)
-   {
-      int byMagic = FindGroupByMagic(magic);
-      if(byMagic >= 0) return EnsureNamedGroup(byMagic, cc);
-   }
+   string manual = (magic != 0) ? ManualNameForMagic(magic) : "";
+   string key;
+   if(manual != "") key = "D:" + NameKey(manual);
+   else if(magic != 0) key = "M" + IntegerToString(magic);
+   else key = (cc == "") ? "M0" : "C:" + cc;
 
-   if(cc != "")
+   for(int i = 0; i < ArraySize(g_groups); i++)
    {
-      int named = FindGroupByName(cc);
-      if(named >= 0)
-      {
-         AddMagicToGroup(named, magic);
-         return named;
-      }
-   }
-   else if(magic == 0)
-   {
-      for(int i = 0; i < ArraySize(g_groups); i++)
-         if(g_groups[i].key == "M0") return i;
+      if(g_groups[i].key != key) continue;
+      if(manual != "") AddMagicToGroup(i, magic);
+      return i;
    }
 
    int n = ArraySize(g_groups);
    ArrayResize(g_groups, n + 1);
-   g_groups[n].key         = (cc != "") ? NameKey(cc) : ((magic != 0) ? "M" + IntegerToString(magic) : "M0");
+   g_groups[n].key         = key;
    g_groups[n].magic       = magic;
    g_groups[n].magics      = "";
-   g_groups[n].comment     = cc;
+   g_groups[n].comment     = (manual != "") ? manual : cc;
    g_groups[n].magic_label = "";
    g_groups[n].count       = 0;
-   AddMagicToGroup(n, magic);
+   if(magic != 0) AddMagicToGroup(n, magic);
    return n;
-}
-
-// Adaptive auto-merge: compare every detected name's candidate base. A suffix is
-// removed only when at least two distinct raw names belong to that same base
-// (or the exact base name exists alongside a suffixed variant). A single name is
-// never shortened, so e.g. a future "GEDIYA M30" with no sibling stays intact.
-void MergeAutoInstanceGroups()
-{
-   string targets[];
-   ArrayResize(targets, 0);
-
-   for(int i = 0; i < ArraySize(g_groups); i++)
-   {
-      if(g_groups[i].comment == "") continue;
-      string base = InstanceBaseName(g_groups[i].comment);
-      string baseKey = NameKey(base);
-      bool listed = false;
-      for(int k = 0; k < ArraySize(targets); k++)
-         if(targets[k] == baseKey) { listed = true; break; }
-      if(listed) continue;
-
-      int rawCount = 0;
-      bool hasVariant = false;
-      for(int j = 0; j < ArraySize(g_groups); j++)
-      {
-         if(g_groups[j].comment == "") continue;
-         string cj = InstanceBaseName(g_groups[j].comment);
-         if(NameKey(cj) != baseKey) continue;
-         rawCount++;
-         if(NameKey(g_groups[j].comment) != baseKey) hasVariant = true;
-      }
-      if(rawCount >= 2 && hasVariant)
-      {
-         int t = ArraySize(targets);
-         ArrayResize(targets, t + 1);
-         targets[t] = baseKey;
-      }
-   }
-
-   for(int t = 0; t < ArraySize(targets); t++)
-   {
-      string wanted = targets[t];
-      int keep = -1;
-      string canonical = "";
-
-      // Prefer an already-unadorned name ("Legacy") as the display spelling.
-      for(int i = 0; i < ArraySize(g_groups); i++)
-      {
-         if(g_groups[i].comment != "" && NameKey(g_groups[i].comment) == wanted)
-         {
-            keep = i;
-            canonical = g_groups[i].comment;
-            break;
-         }
-      }
-      if(keep < 0)
-      {
-         for(int i = 0; i < ArraySize(g_groups); i++)
-         {
-            if(g_groups[i].comment == "") continue;
-            string candidate = InstanceBaseName(g_groups[i].comment);
-            if(NameKey(candidate) == wanted)
-            {
-               keep = i;
-               canonical = candidate;
-               break;
-            }
-         }
-      }
-      if(keep < 0) continue;
-
-      g_groups[keep].comment = canonical;
-      g_groups[keep].key = NameKey(canonical);
-
-      // Merge every other suffix variant into the chosen group, removing its duplicate.
-      for(int j = ArraySize(g_groups) - 1; j >= 0; j--)
-      {
-         if(j == keep || g_groups[j].comment == "") continue;
-         string candidate = InstanceBaseName(g_groups[j].comment);
-         if(NameKey(candidate) != wanted) continue;
-         keep = MergeGroups(keep, j);
-      }
-   }
-
-   // Second adaptive layer: one EA can also have descriptive variants that share a
-   // multi-word family prefix, e.g. "Kong BTC Daily Breakout Sell", "Kong BTC M15
-   // Breakout Buy". Group names with the same first two words when at least one has
-   // additional words. Exact two-word names anchor the display spelling; a lone
-   // multi-word name is never shortened.
-   string ftargets[];
-   ArrayResize(ftargets, 0);
-   for(int i = 0; i < ArraySize(g_groups); i++)
-   {
-      if(g_groups[i].comment == "") continue;
-      string prefix = FamilyPrefix2(g_groups[i].comment);
-      string prefixKey = NameKey(prefix);
-      bool listed = false;
-      for(int k = 0; k < ArraySize(ftargets); k++)
-         if(ftargets[k] == prefixKey) { listed = true; break; }
-      if(listed) continue;
-
-      int members = 0;
-      bool hasVariant = false;
-      for(int j = 0; j < ArraySize(g_groups); j++)
-      {
-         if(g_groups[j].comment == "") continue;
-         if(NameKey(FamilyPrefix2(g_groups[j].comment)) != prefixKey) continue;
-         members++;
-         if(FamilyPrefixPos(g_groups[j].comment) >= 0) hasVariant = true;
-      }
-      if(members >= 2 && hasVariant)
-      {
-         int t = ArraySize(ftargets);
-         ArrayResize(ftargets, t + 1);
-         ftargets[t] = prefixKey;
-      }
-   }
-
-   for(int t = 0; t < ArraySize(ftargets); t++)
-   {
-      string wanted = ftargets[t];
-      int keep = -1;
-      string canonical = "";
-
-      for(int i = 0; i < ArraySize(g_groups); i++)
-      {
-         if(g_groups[i].comment != "" && FamilyPrefixPos(g_groups[i].comment) < 0 &&
-            NameKey(g_groups[i].comment) == wanted)
-         {
-            keep = i;
-            canonical = g_groups[i].comment;
-            break;
-         }
-      }
-      if(keep < 0)
-      {
-         for(int i = 0; i < ArraySize(g_groups); i++)
-         {
-            if(g_groups[i].comment == "") continue;
-            string candidate = FamilyPrefix2(g_groups[i].comment);
-            if(NameKey(candidate) == wanted)
-            {
-               keep = i;
-               canonical = candidate;
-               break;
-            }
-         }
-      }
-      if(keep < 0) continue;
-
-      g_groups[keep].comment = canonical;
-      g_groups[keep].key = NameKey(canonical);
-
-      for(int j = ArraySize(g_groups) - 1; j >= 0; j--)
-      {
-         if(j == keep || g_groups[j].comment == "") continue;
-         string candidate = FamilyPrefix2(g_groups[j].comment);
-         if(NameKey(candidate) != wanted) continue;
-         keep = MergeGroups(keep, j);
-      }
-   }
 }
 
 bool GroupLess(const int a, const int b)
@@ -2163,6 +1988,7 @@ void OnClick(const int x, const int y)
    {
       g_dirty = false;
       g_retry = true;
+      RefreshManualNames(true);
       ScanHistory();
       ResolveSelection();
       RebuildView();
@@ -2358,8 +2184,8 @@ void ScanHistory()
       }
       if(d.osetup <= 0) d.osetup = d.msc;
 
-      // Prefer the deal comment, then the order comment. The same detected name
-      // joins this magic to every other magic used by that EA.
+      // Keep the raw comment only as a fallback display label for unnamed magics.
+      // Grouping itself comes exclusively from the manual dashboard directory.
       string gname = (cc != "") ? cc : order_cc;
       d.cc    = gname;
       d.gid   = -1;
@@ -2386,18 +2212,11 @@ void ScanHistory()
 
    // Include live-only magics before fixing the group index of every deal.
    AddLiveGroups();
-   MergeAutoInstanceGroups();
    for(int i = 0; i < ArraySize(g_deals); i++)
    {
       int gi = -1;
       if(g_deals[i].magic != 0) gi = FindGroupByMagic(g_deals[i].magic);
-      else if(g_deals[i].cc != "")
-      {
-         gi = FindGroupByName(g_deals[i].cc);
-         if(gi < 0) gi = FindGroupByName(InstanceBaseName(g_deals[i].cc));
-      }
-      if(gi < 0)
-         gi = FindOrAddGroup(g_deals[i].magic, (g_deals[i].magic == 0) ? InstanceBaseName(g_deals[i].cc) : g_deals[i].cc);
+      else gi = FindOrAddGroup(0, g_deals[i].cc);
       g_deals[i].gid = gi;
    }
 
@@ -2597,6 +2416,7 @@ int OnInit()
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
 
    CreateUI();
+   RefreshManualNames(true);
    RefreshAll();
 
    EventSetMillisecondTimer(100);
@@ -2614,6 +2434,13 @@ void OnDeinit(const int reason)
 
 void OnTimer()
 {
+   if(RefreshManualNames(false))
+   {
+      g_dirty = false;
+      RefreshAll();
+      return;
+   }
+
    if(g_dirty)
    {
       g_dirty = false;

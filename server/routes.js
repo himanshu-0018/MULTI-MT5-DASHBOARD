@@ -354,6 +354,27 @@ router.post('/slippage/sync', (req, res) => {
     }
 });
 
+// Read-only directory used by SlippageInspector.mq5. Only names explicitly saved
+// by the user are published; placeholders and default/auto rows are excluded.
+router.get('/ea-directory', (req, res) => {
+    try {
+        const names = db.prepare(`
+            SELECT magic_number, ea_name
+            FROM ea_registry
+            WHERE name_source = 'manual'
+              AND magic_number <> 0
+              AND ea_name <> ''
+              AND ea_name <> 'EA #' || magic_number
+              AND ea_name <> 'Unknown EA'
+            ORDER BY magic_number
+        `).all();
+        res.set('Cache-Control', 'no-store');
+        res.json({ success: true, names });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 const STALE_SECONDS = 30; // terminals with no sync for 30s are deleted (EA syncs every 5s)
 
 // EA names, profiles, share links and floating P&L history (equity DD) are kept — only live/trade data is removed
