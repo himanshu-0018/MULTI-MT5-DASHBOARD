@@ -486,8 +486,10 @@ function rangeFilter(req, col) {
     const params = [];
     let sql = '';
     const { from, to } = req.query;
-    if (isYMD(from)) { sql += ` AND ${DAY(col)} >= ?`; params.push(from); }
-    if (isYMD(to)) { sql += ` AND ${DAY(col)} <= ?`; params.push(to); }
+    // MT5 timestamps are stored normalized as YYYY-MM-DD HH:MM:SS, so plain string
+    // comparisons are equivalent to comparing dates and allow timestamp indexes.
+    if (isYMD(from)) { sql += ` AND ${col} >= ?`; params.push(from); }
+    if (isYMD(to)) { sql += ` AND ${col} <= ?`; params.push(to + ' 23:59:59'); }
     return { sql, params };
 }
 
@@ -896,18 +898,35 @@ function rangeStart(req) {
 }
 const includesToday = (req) => !isYMD(req.query.to) || req.query.to >= new Date().toISOString().slice(0, 10);
 
+// Per-request memo shared by the overall/per-EA drawdown walks.
+const ddRequestMemo = new WeakMap();
+function ddMemo(req) {
+    let memo = ddRequestMemo.get(req);
+    if (!memo) { memo = {}; ddRequestMemo.set(req, memo); }
+    return memo;
+}
+
 // Accounts that make up the starting balance of this scope (for an EA: only accounts it traded on)
 function involvedAccounts(req, magics) {
     const a = scopeFilter(req, { useEA: false });
     let accs = db.prepare(`SELECT account_number, balance FROM accounts WHERE 1=1 ${a.sql}`).all(...a.params);
     if (magics) {
-        const p = [];
-        const m = inList('magic_number', magics, p);
-        const used = new Set(db.prepare(`
-            SELECT account_number FROM trades WHERE 1=1 ${m}
-            UNION SELECT account_number FROM open_positions WHERE 1=1 ${m}
-            UNION SELECT account_number FROM floating_samples WHERE 1=1 ${m}
-        `).all(...p, ...p, ...p).map((r) => r.account_number));
+        const memo = ddMemo(req);
+        if (!memo.accountsByMagic) {
+            const map = new Map();
+            for (const table of ['trades', 'open_positions', 'floating_samples']) {
+                for (const row of db.prepare(`SELECT DISTINCT magic_number, account_number FROM ${table}`).all()) {
+                    if (!map.has(row.magic_number)) map.set(row.magic_number, new Set());
+                    map.get(row.magic_number).add(row.account_number);
+                }
+            }
+            memo.accountsByMagic = map;
+        }
+        const used = new Set();
+        for (const magic of magics) {
+            const accounts = memo.accountsByMagic.get(magic);
+            if (accounts) for (const account of accounts) used.add(account);
+        }
         accs = accs.filter((x) => used.has(x.account_number));
     }
     return accs;
@@ -939,9 +958,13 @@ function ddWalk(req, magics = null, withCurve = false) {
         if (requestedEAs.length) magics = magicsForEAs(requestedEAs);
     }
     const accs = involvedAccounts(req, magics);
-    const netAll = {};
-    db.prepare('SELECT account_number, COALESCE(SUM(net_profit), 0) AS s FROM trades GROUP BY account_number').all()
-        .forEach((r) => { netAll[r.account_number] = r.s; });
+    const memo = ddMemo(req);
+    if (!memo.netAll) {
+        memo.netAll = {};
+        db.prepare('SELECT account_number, COALESCE(SUM(net_profit), 0) AS s FROM trades GROUP BY account_number').all()
+            .forEach((r) => { memo.netAll[r.account_number] = r.s; });
+    }
+    const netAll = memo.netAll;
     let base = accs.reduce((s, a) => s + a.balance - (netAll[a.account_number] || 0), 0);
     const start = rangeStart(req);
     if (start) {
@@ -1009,9 +1032,32 @@ function ddWalk(req, magics = null, withCurve = false) {
     };
 }
 
+// Both /charts/equity-curve and /drawdown need the same overall walk. Keep a very
+// short result cache so simultaneous dashboard requests share it without making
+// live data noticeably stale. Auto-refresh runs every 5s; TTL is shorter.
+const ddCache = new Map();
+const DD_CACHE_MS = 5000;
+function cachedDdWalk(req, magics = null, withCurve = false) {
+    const key = JSON.stringify([
+        req.scope.mode, req.scope.shareId || null, req.scope.profile ? req.scope.profile.id : null,
+        req.scope.accounts || null, req.scope.minDate || null,
+        req.query.account ?? null, req.query.ea ?? null, req.query.from || null, req.query.to || null,
+        magics ? magics.slice().sort((a, b) => a - b) : '*', withCurve
+    ]);
+    const now = Date.now();
+    const hit = ddCache.get(key);
+    if (hit && hit.expires > now) return hit.value;
+    const value = ddWalk(req, magics, withCurve);
+    ddCache.set(key, { expires: Date.now() + DD_CACHE_MS, value });
+    if (ddCache.size > 120) {
+        for (const [k, v] of ddCache) if (v.expires <= now) ddCache.delete(k);
+    }
+    return value;
+}
+
 router.get('/charts/equity-curve', (req, res) => {
     try {
-        const w = ddWalk(req, null, true);
+        const w = cachedDdWalk(req, null, true);
         res.json({ success: true, curve: w.curve, start_balance: w.start_balance, drawdown: w.balance });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
@@ -1021,7 +1067,8 @@ router.get('/charts/equity-curve', (req, res) => {
 // Overall + per-EA max drawdown (balance & equity based), live
 router.get('/drawdown', (req, res) => {
     try {
-        const overall = ddWalk(req);
+        // Compute/populate the curve form so this is shared with /charts/equity-curve.
+        const overall = cachedDdWalk(req, null, true);
         const f = scopeFilter(req, { date: 'close_time' });
         const r = rangeFilter(req, 'close_time');
         const o = scopeFilter(req);
@@ -1041,7 +1088,7 @@ router.get('/drawdown', (req, res) => {
             groups[name].magic_numbers.push(m);
         });
         const eas = Object.values(groups).map((g) => {
-            const w = ddWalk(req, g.magic_numbers);
+            const w = cachedDdWalk(req, g.magic_numbers);
             return { ...g, magic_numbers: g.magic_numbers.sort((a, b) => a - b), start_balance: w.start_balance, floating_now: w.floating_now, balance: w.balance, equity: w.equity, equity_samples: w.equity_samples };
         }).sort((a, b) => b.equity.max_dd - a.equity.max_dd || b.balance.max_dd - a.balance.max_dd);
 

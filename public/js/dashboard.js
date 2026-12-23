@@ -119,7 +119,10 @@ async function boot() {
   firstLoad = true;
   await refreshDashboard();
   stopRefresh();
-  refreshTimer = setInterval(() => refreshDashboard(), 5000);
+  refreshTimer = setInterval(() => {
+    if (document.hidden) return;
+    refreshDashboard(false, Date.now() - lastHeavyRefresh >= HEAVY_REFRESH_MS);
+  }, 5000);
 }
 
 function applyModeUI() {
@@ -231,6 +234,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
   initRangeFilter();
   initDDMode();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || document.body.classList.contains('locked')) return;
+    refreshDashboard(false, Date.now() - lastHeavyRefresh >= HEAVY_REFRESH_MS);
+  });
   setTimeout(() => $('loader').classList.add('hidden'), 1200);
   await boot();
 });
@@ -262,15 +269,26 @@ function initRangeFilter() {
 let refreshing = false;
 let refreshQueued = false;
 let queuedSpin = false;
-async function refreshDashboard(spin = false) {
+let queuedHeavy = false;
+let lastHeavyRefresh = 0;
+const HEAVY_REFRESH_MS = 15000;
+async function refreshDashboard(spin = false, includeHeavy = true) {
   if (document.body.classList.contains('locked')) return;
   // A filter can change while the 5-second poll is still in flight. Remember the
   // change and run one more cycle with the new selection instead of dropping it.
-  if (refreshing) { refreshQueued = true; queuedSpin = queuedSpin || spin; return; }
+  if (refreshing) { refreshQueued = true; queuedSpin = queuedSpin || spin; queuedHeavy = queuedHeavy || includeHeavy; return; }
   refreshing = true;
   if (spin) { const ic = $('refreshIcon'); ic.classList.add('spin-once'); setTimeout(() => ic.classList.remove('spin-once'), 700); }
   try {
-    await Promise.all([fetchAccountsList(), fetchEAList(), fetchOverview(), fetchEquity(), fetchDrawdown(), fetchCalendar(), fetchPositions(), fetchPendingOrders()]);
+    // Equity/drawdown are the heavy sections. Refresh them on initial/manual/filter
+    // updates, but only every 15s during background polling; lightweight stats keep
+    // their 5s cadence so opening Show trades is not competing with a constant queue
+    // of drawdown calculations.
+    const withHeavy = includeHeavy || !lastHeavyRefresh || Date.now() - lastHeavyRefresh >= HEAVY_REFRESH_MS;
+    if (withHeavy) lastHeavyRefresh = Date.now();
+    const jobs = [fetchAccountsList(), fetchEAList(), fetchOverview(), fetchCalendar(), fetchPositions(), fetchPendingOrders()];
+    if (withHeavy) jobs.push(fetchEquity(), fetchDrawdown());
+    await Promise.all(jobs);
     $('lastUpdated').textContent = new Date().toLocaleTimeString();
     $('dataMode').textContent = isShare() ? 'Shared read-only view' : 'Cloud Sync';
     // If the trades popup is open, follow the top filters (period / account / EA / profile)
@@ -279,7 +297,7 @@ async function refreshDashboard(spin = false) {
       if (sig !== tmState.sig) { tmState.sig = sig; loadEATrades(false); }
       // Slippage Inspector reports asynchronously. Keep the first page fresh so a row's
       // slippage appears without having to close and reopen Show trades.
-      else if (!tmState.loading && tmState.trades.length <= TM_PAGE) loadEATrades(false);
+      else if (!tmState.loading && tmState.trades.length <= TM_PAGE && Date.now() - tmState.lastLoadedAt >= 30000) loadEATrades(false);
     }
     // keep an open calendar day in sync with the top filters
     if (dayState.open && dayState.date) {
@@ -292,8 +310,9 @@ async function refreshDashboard(spin = false) {
     refreshing = false;
     if (refreshQueued) {
       const again = queuedSpin;
-      refreshQueued = false; queuedSpin = false;
-      refreshDashboard(again);
+      const againHeavy = queuedHeavy;
+      refreshQueued = false; queuedSpin = false; queuedHeavy = false;
+      refreshDashboard(again, againHeavy);
     }
   }
 }
@@ -1235,7 +1254,7 @@ async function fetchPendingOrders() {
 // EA TRADES POPUP — every closed trade of one EA for the selected period
 // ═══════════════════════════════════════════════════════════════
 const TM_PAGE = 100;
-let tmState = { open: false, ea: null, trades: [], total: 0, totals: null, loading: false, sig: '' };
+let tmState = { open: false, ea: null, trades: [], total: 0, totals: null, loading: false, sig: '', lastLoadedAt: 0 };
 
 const fmtDayLabel = (ymd) => {
   const d = new Date(ymd + 'T00:00:00');
@@ -1271,7 +1290,7 @@ function closeTradesModal() {
 
 async function openEATrades(eaName) {
   if (!eaName) return;
-  tmState = { open: true, ea: eaName, trades: [], total: 0, totals: null, loading: false, sig: filterSignature() };
+  tmState = { open: true, ea: eaName, trades: [], total: 0, totals: null, loading: false, sig: filterSignature(), lastLoadedAt: 0 };
   $('tmTitle').textContent = `Trades — ${eaName}`;
   $('tmPeriodText').textContent = tmPeriodLabel();
   $('tmMeta').textContent = '';
@@ -1298,6 +1317,7 @@ async function loadEATrades(append) {
     renderTradesRows();
     const magics = (d.ea.magic_numbers || []).join(', ');
     $('tmMeta').textContent = `${tmState.trades.length} of ${tmState.total} trade${tmState.total === 1 ? '' : 's'}${magics ? ' • magic ' + magics : ''}`;
+    tmState.lastLoadedAt = Date.now();
     renderTradesMore();
   } catch (e) {
     if (!(e instanceof AuthError)) {

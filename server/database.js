@@ -278,13 +278,17 @@ function initDB() {
     // ─── INDEXES ───
     db.exec(`
         CREATE INDEX IF NOT EXISTS idx_samples_time ON floating_samples(sample_time);
+        CREATE INDEX IF NOT EXISTS idx_samples_account_time ON floating_samples(account_number, sample_time);
+        CREATE INDEX IF NOT EXISTS idx_samples_magic_account_time ON floating_samples(magic_number, account_number, sample_time);
         CREATE INDEX IF NOT EXISTS idx_trades_account ON trades(account_number);
         CREATE INDEX IF NOT EXISTS idx_trades_magic ON trades(magic_number);
         CREATE INDEX IF NOT EXISTS idx_trades_close ON trades(close_time);
         CREATE INDEX IF NOT EXISTS idx_trades_combo ON trades(account_number, magic_number);
         CREATE INDEX IF NOT EXISTS idx_snapshots_date ON daily_snapshots(account_number, snapshot_date);
         CREATE INDEX IF NOT EXISTS idx_open_account ON open_positions(account_number);
+        CREATE INDEX IF NOT EXISTS idx_open_magic ON open_positions(magic_number);
         CREATE INDEX IF NOT EXISTS idx_pending_account ON pending_orders(account_number);
+        CREATE INDEX IF NOT EXISTS idx_pending_magic ON pending_orders(magic_number);
         CREATE INDEX IF NOT EXISTS idx_registry_name ON ea_registry(ea_name);
         CREATE INDEX IF NOT EXISTS idx_slippage_position ON trade_slippage(account_number, position_id);
     `);
