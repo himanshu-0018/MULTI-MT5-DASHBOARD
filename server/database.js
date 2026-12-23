@@ -269,6 +269,12 @@ function initDB() {
             ELSE 'manual' END`);
     }
 
+    // Dashboard auto-naming has been retired. Clear only names that were assigned
+    // automatically; names typed by the user (name_source = 'manual') are preserved.
+    db.prepare(`UPDATE ea_registry
+        SET ea_name = 'EA #' || magic_number, name_source = 'default'
+        WHERE name_source = 'auto'`).run();
+
     // ─── INDEXES ───
     db.exec(`
         CREATE INDEX IF NOT EXISTS idx_samples_time ON floating_samples(sample_time);

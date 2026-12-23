@@ -9,101 +9,6 @@ function normalizeDate(dateStr) {
     return dateStr.replace(/\./g, '-').trim();
 }
 
-// Auto-detected EA comments may append an instance code ("HODL My Leash L1",
-// "Legacy S3", a future "MyEA (Run 2)"). These helpers only propose a base name;
-// canonicalEaNameMap() collapses names only when several detected names share it.
-// A lone name is never shortened, and manual names are never rewritten.
-function cleanEaLabel(raw) {
-    return String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-function trimInstanceSeparators(name) {
-    return name.replace(/[\s._#:-]+$/, '').trim();
-}
-function instanceBaseName(raw) {
-    const s = cleanEaLabel(raw);
-    if (s.length < 4) return s;
-
-    if (s.endsWith(')') || s.endsWith(']')) {
-        const match = /^(.*?)[\s._#:-]*[\(\[]\s*([^()\[\]]+?)\s*[\)\]]$/.exec(s);
-        if (match) {
-            const token = match[2];
-            if (token.length <= 24 && /\d/.test(token) && /^[#A-Za-z0-9 ._-]+$/.test(token)) {
-                const base = trimInstanceSeparators(match[1]);
-                if (base.length >= 2) return base;
-            }
-        }
-        return s;
-    }
-
-    const separated = /^(.*?)[\s._#:-]+(#?[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)$/.exec(s);
-    if (separated && /\d/.test(separated[2])) {
-        const base = trimInstanceSeparators(separated[1]);
-        if (base.length >= 2) return base;
-    }
-
-    const attached = /^(.*?)(\d+(?:\.\d+)*)$/.exec(s);
-    if (attached) {
-        const base = trimInstanceSeparators(attached[1]);
-        if (base.length >= 2) return base;
-    }
-    return s;
-}
-function canonicalEaNameMap(rawNames) {
-    const entries = new Map();
-    for (const raw of rawNames) {
-        const clean = cleanEaLabel(raw);
-        if (!clean) continue;
-        const key = clean.toLowerCase();
-        if (!entries.has(key)) entries.set(key, { key, raw: clean, base: instanceBaseName(clean), baseKey: instanceBaseName(clean).toLowerCase() });
-    }
-
-    const clusters = new Map();
-    for (const entry of entries.values()) {
-        if (!clusters.has(entry.baseKey)) clusters.set(entry.baseKey, []);
-        clusters.get(entry.baseKey).push(entry);
-    }
-
-    const canonicalByRaw = new Map();
-    for (const entry of entries.values()) canonicalByRaw.set(entry.key, entry.raw);
-    for (const [baseKey, members] of clusters) {
-        if (members.length < 2 || !members.some((m) => m.key !== baseKey)) continue;
-        const anchor = members.find((m) => m.key === baseKey);
-        const chosen = anchor || members.slice().sort((a, b) => a.raw.length - b.raw.length || a.raw.localeCompare(b.raw))[0];
-        const canonical = anchor ? anchor.raw : instanceBaseName(chosen.raw);
-        if (canonical.length < 2) continue;
-        for (const member of members) canonicalByRaw.set(member.key, canonical);
-    }
-
-    // Second layer: variants from one EA may differ by descriptive words rather than
-    // a trailing code ("Kong BTC Daily Breakout Sell" / "Kong BTC M15 Breakout Buy").
-    // Group names that share the first two words, requiring at least one longer
-    // variant. Exact two-word names act as anchors. Lone multi-word names never change.
-    const normalized = new Map();
-    for (const entry of entries.values()) {
-        const name = canonicalByRaw.get(entry.key);
-        const key = name.toLowerCase();
-        if (!normalized.has(key)) normalized.set(key, { name, tokens: name.split(' '), rawKeys: new Set() });
-        normalized.get(key).rawKeys.add(entry.key);
-    }
-    const families = new Map();
-    for (const item of normalized.values()) {
-        if (item.tokens.length < 2) continue;
-        const familyKey = item.tokens.slice(0, 2).join(' ').toLowerCase();
-        if (!families.has(familyKey)) families.set(familyKey, []);
-        families.get(familyKey).push(item);
-    }
-    for (const [familyKey, members] of families) {
-        const variants = members.filter((m) => m.tokens.length > 2);
-        if (!variants.length || members.length < 2) continue;
-        const anchor = members.find((m) => m.tokens.length === 2 && m.name.toLowerCase() === familyKey);
-        const chosen = anchor || variants.slice().sort((a, b) => a.name.length - b.name.length || a.name.localeCompare(b.name))[0];
-        const canonical = anchor ? anchor.name : chosen.tokens.slice(0, 2).join(' ');
-        if (canonical.length < 2) continue;
-        for (const member of members) for (const rawKey of member.rawKeys) canonicalByRaw.set(rawKey, canonical);
-    }
-    return canonicalByRaw;
-}
-
 const DAY = (col) => `substr(REPLACE(${col}, '.', '-'), 1, 10)`;
 const isYMD = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
 const PALETTE = ['#22d3ee', '#a855f7', '#34d399', '#fbbf24', '#60a5fa', '#fb7185', '#f472b6', '#2dd4bf', '#f97316', '#818cf8'];
@@ -374,7 +279,8 @@ router.post('/ea/sync', (req, res) => {
 
 // ==========================================
 // 📥 1b. SLIPPAGE INSPECTOR SYNC (called by SlippageInspector.mq5 — public, like /ea/sync)
-// Accepts whole-trade slippage keyed by the closing deal ticket(s), plus detected EA names.
+// Accepts whole-trade slippage keyed by the closing deal ticket(s) only.
+// EA naming is manual in the dashboard; any legacy ea_names field is ignored.
 // ==========================================
 const SLIPPAGE_MAX_TRADES = 5000;
 
@@ -385,81 +291,14 @@ router.post('/slippage/sync', (req, res) => {
         if (!account || account.length > 64) {
             return res.status(400).json({ success: false, error: 'Missing or invalid account_number' });
         }
-        const names = Array.isArray(body.ea_names) ? body.ea_names : [];
         const trades = Array.isArray(body.trades) ? body.trades : [];
         if (trades.length > SLIPPAGE_MAX_TRADES) {
             return res.status(413).json({ success: false, error: `At most ${SLIPPAGE_MAX_TRADES} trades per upload` });
         }
 
-        const counts = { tickets: 0, trades: 0, names_created: 0, names_updated: 0, names_kept: 0 };
+        const counts = { tickets: 0, trades: 0 };
         const sync = db.transaction(() => {
-            const findName = db.prepare('SELECT ea_name, name_source FROM ea_registry WHERE magic_number = ?');
-            const canonicalName = db.prepare(`
-                SELECT ea_name FROM ea_registry
-                WHERE lower(ea_name) = lower(?) AND ea_name <> ('EA #' || magic_number)
-                ORDER BY CASE name_source WHEN 'manual' THEN 0 ELSE 1 END, id
-                LIMIT 1
-            `);
-            const insertName = db.prepare("INSERT INTO ea_registry (magic_number, ea_name, name_source) VALUES (?, ?, 'auto')");
-            const updateName = db.prepare("UPDATE ea_registry SET ea_name = ?, name_source = 'auto' WHERE magic_number = ?");
             const ensureMagic = db.prepare("INSERT OR IGNORE INTO ea_registry (magic_number, ea_name, name_source) VALUES (?, ?, 'default')");
-
-            // Build adaptive clusters from the incoming feed plus existing real names. Including
-            // registry names lets variants discovered on different accounts (each Inspector
-            // instance uploads one account) converge on the same base. Default placeholders
-            // like "EA #12345" are never used as naming evidence.
-            const registryRows = db.prepare('SELECT magic_number, ea_name, name_source FROM ea_registry').all();
-            const evidence = registryRows
-                .filter((r) => r.name_source !== 'default' && r.ea_name && r.ea_name !== `EA #${r.magic_number}` && r.ea_name !== 'Unknown EA')
-                .map((r) => r.ea_name);
-            const incoming = [];
-            for (const item of names) {
-                const magic = Number(item && item.magic_number);
-                if (!Number.isSafeInteger(magic) || magic === 0) continue;
-                const raw = cleanEaLabel(item && item.ea_name).slice(0, 120);
-                if (!raw) continue;
-                incoming.push({ magic, raw });
-                evidence.push(raw);
-            }
-            const canonicalByRaw = canonicalEaNameMap(evidence);
-            const canonicalFor = (raw) => {
-                const label = cleanEaLabel(raw);
-                return canonicalByRaw.get(label.toLowerCase()) || label;
-            };
-
-            // Converge existing auto-named rows when enough sibling evidence exists, even
-            // if that row's own account has not uploaded yet.
-            for (const row of registryRows) {
-                if (row.name_source !== 'auto') continue;
-                const mergedName = canonicalFor(row.ea_name).slice(0, 60);
-                if (mergedName && mergedName !== row.ea_name) {
-                    updateName.run(mergedName, row.magic_number);
-                    counts.names_updated++;
-                }
-            }
-
-            // Only default or previously auto-detected names are changed here. A name typed
-            // by the user on the dashboard is never overwritten by the MT5 terminal.
-            for (const entry of incoming) {
-                const magic = entry.magic;
-                const detected = canonicalFor(entry.raw).slice(0, 60);
-                if (!detected) continue;
-                const existing = findName.get(magic);
-                if (!existing) {
-                    const canonical = canonicalName.get(detected);
-                    insertName.run(magic, canonical ? canonical.ea_name : detected);
-                    counts.names_created++;
-                } else if (existing.name_source === 'manual') {
-                    counts.names_kept++;
-                } else {
-                    const canonical = canonicalName.get(detected);
-                    const finalName = canonical ? canonical.ea_name : detected;
-                    if (existing.ea_name !== finalName || existing.name_source !== 'auto') {
-                        updateName.run(finalName, magic);
-                        counts.names_updated++;
-                    }
-                }
-            }
 
             const upsertSlippage = db.prepare(`
                 INSERT INTO trade_slippage (
@@ -507,12 +346,7 @@ router.post('/slippage/sync', (req, res) => {
             success: true,
             account_number: account,
             trades_received: counts.trades,
-            tickets_stored: counts.tickets,
-            ea_names: {
-                created: counts.names_created,
-                updated: counts.names_updated,
-                kept_manual: counts.names_kept
-            }
+            tickets_stored: counts.tickets
         });
     } catch (err) {
         console.error('Error during slippage sync:', err);

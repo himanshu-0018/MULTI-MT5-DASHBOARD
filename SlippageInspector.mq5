@@ -16,12 +16,11 @@
 //
 //  Experts are grouped by their detected EA name, not by magic number: several
 //  magics used by the same EA are shown once with all magics and trades merged.
-//  The optional dashboard sync sends whole-trade slippage and detected magics ->
-//  EA names to the MT5 dashboard, which shows slippage in its trade history and
-//  uses the names to replace placeholder "EA #<magic>" labels.
+//  The optional dashboard sync sends whole-trade slippage only. EA names on the
+//  dashboard are assigned manually by the user and are never uploaded or changed.
 //+------------------------------------------------------------------+
 #property copyright "Slippage Inspector"
-#property version   "2.15"
+#property version   "2.16"
 #property description "Whole-trade slippage inspector: full-chart panel, expert list on the left,"
 #property description "one row per trade with the combined entry+exit execution slippage,"
 #property description "merged by EA name and optionally shared with the MT5 dashboard."
@@ -2441,30 +2440,6 @@ string JsonEscape(const string raw)
    return s;
 }
 
-// Every detected name is sent with ALL magic numbers attached to that group. The
-// dashboard uses this mapping to replace default "EA #<magic>" labels automatically.
-string BuildEaNamesJson()
-{
-   string json = "[";
-   int cnt = 0;
-   for(int i = 0; i < ArraySize(g_groups); i++)
-   {
-      if(g_groups[i].comment == "" || g_groups[i].magics == "") continue;
-      string parts[];
-      int n = StringSplit(g_groups[i].magics, StringGetCharacter(",", 0), parts);
-      for(int k = 0; k < n; k++)
-      {
-         long magic = (long)StringToInteger(parts[k]);
-         if(magic == 0) continue;
-         if(cnt > 0) json += ",";
-         json += "{\"magic_number\":" + IntegerToString(magic)
-               + ",\"ea_name\":\"" + JsonEscape(g_groups[i].comment) + "\"}";
-         cnt++;
-      }
-   }
-   return json + "]";
-}
-
 bool SyncedKeyExists(const string key)
 {
    for(int i = 0; i < ArraySize(g_synced_keys); i++)
@@ -2536,7 +2511,6 @@ void SyncDashboard()
 {
    if(!InpSyncDashboard || InpSlippageSyncUrl == "" || InpSyncIntervalSec <= 0) return;
 
-   string namesJson = BuildEaNamesJson();
    string rows = "";
    string keys[];
    int batched = 0;
@@ -2576,8 +2550,7 @@ void SyncDashboard()
    }
 
    string account = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
-   string payload = "{\"account_number\":\"" + account + "\",\"ea_names\":" + namesJson
-                  + ",\"trades\":[" + rows + "]}";
+   string payload = "{\"account_number\":\"" + account + "\",\"trades\":[" + rows + "]}";
    string response = "";
    int code = SendDashboardPayload(payload, response);
 
