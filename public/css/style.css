@@ -196,6 +196,9 @@ body.share-mode .share-only.hidden { display: inline-flex !important; }
 .field:focus { outline: none; border-color: #22d3ee; box-shadow: 0 0 0 2px rgba(34,211,238,0.2); }
 .field::-webkit-calendar-picker-indicator { filter: invert(0.7); cursor: pointer; }
 select.field option { background: #0f172a; }
+.ea-name-tools { position: sticky; top: 0; z-index: 15; margin: 0 -4px 12px; padding: 3px 4px 10px; background: rgba(11,18,36,0.96); border-bottom: 1px solid rgba(148,163,184,0.1); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.field.ea-name-search { padding-left: 36px; padding-right: 12px; }
+.ea-name-search::-webkit-search-cancel-button { display: none; }
 
 .btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 42px; padding: 0 18px; border-radius: 10px; font-size: 13px; font-weight: 700; color: #fff; background: linear-gradient(135deg,#0891b2 0%,#7c3aed 100%); box-shadow: 0 8px 24px -8px rgba(34,211,238,0.5); transition: transform .2s ease, box-shadow .2s ease, opacity .2s ease; }
 .btn-primary:hover { transform: translateY(-1px); box-shadow: 0 12px 30px -8px rgba(34,211,238,0.6); }

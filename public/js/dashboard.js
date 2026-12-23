@@ -1397,6 +1397,7 @@ async function openEANames(focusMagic) {
   let d;
   try { d = await request('/ea-names'); } catch (e) { if (!(e instanceof AuthError)) toast(e.message, 'error'); return; }
   const names = [...new Set(d.names.filter((n) => !n.is_default).map((n) => n.ea_name))];
+  const total = d.names.length;
   $('eaNameOptions').innerHTML = names.map((n) => `<option value="${esc(n)}"></option>`).join('');
   const rows = d.names.map((n) => `
     <form class="ea-row flex flex-wrap items-center gap-2 p-2.5 rounded-xl border border-white/5 bg-slate-900/40 ${n.magic_number === focusMagic ? 'row-focus' : ''}" data-magic="${n.magic_number}" data-testid="ea-name-row-${n.magic_number}">
@@ -1407,7 +1408,55 @@ async function openEANames(focusMagic) {
     </form>`).join('');
   const body = openModal('Name your EAs', `
     <p class="text-xs text-slate-400 mb-4">Set a name for each magic number. <span class="text-cyan-300">Give several magic numbers the exact same name to merge them into one EA</span> — their trades, P&amp;L and positions are combined everywhere. Leave empty to reset to the magic number.</p>
-    <div class="space-y-2">${rows || '<p class="text-sm text-slate-500">No magic numbers seen yet.</p>'}</div>`);
+    <div class="ea-name-tools" data-testid="ea-name-search-tools">
+      <div class="flex items-center gap-2">
+        <div class="relative flex-1 min-w-0">
+          <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+          <input id="eaNameSearch" class="field ea-name-search w-full" type="search" inputmode="search" autocomplete="off" spellcheck="false" placeholder="Search magic number or current name…" aria-label="Search magic numbers by number or current EA name" data-testid="ea-name-search-input" />
+        </div>
+        <button type="button" id="eaNameSearchClear" class="btn-ghost shrink-0" style="display:none" title="Clear search" data-testid="ea-name-search-clear"><i data-lucide="x" class="w-3.5 h-3.5"></i>Clear</button>
+      </div>
+      <div id="eaNameSearchMeta" class="text-[11px] text-slate-500 mt-1.5" role="status" aria-live="polite" data-testid="ea-name-search-meta">${total} magic number${total === 1 ? '' : 's'}</div>
+    </div>
+    <div id="eaNameList" class="space-y-2">${rows || '<p class="text-sm text-slate-500">No magic numbers seen yet.</p>'}</div>
+    <p id="eaNameSearchEmpty" class="text-center text-sm text-slate-500 py-6" style="display:none" role="status" data-testid="ea-name-search-empty"></p>`);
+  const search = body.querySelector('#eaNameSearch');
+  const clear = body.querySelector('#eaNameSearchClear');
+  const meta = body.querySelector('#eaNameSearchMeta');
+  const empty = body.querySelector('#eaNameSearchEmpty');
+  const forms = [...body.querySelectorAll('form.ea-row')];
+  const applySearch = () => {
+    const raw = search.value.trim();
+    const query = raw.toLowerCase().replace(/^#+/, '');
+    let visible = 0;
+    forms.forEach((f) => {
+      const magic = String(f.dataset.magic || '').toLowerCase();
+      const current = String(f.querySelector('input[name=name]').value || '').toLowerCase();
+      const match = !query || magic.includes(query) || current.includes(query);
+      f.style.display = match ? '' : 'none';
+      if (match) visible++;
+    });
+    clear.style.display = raw ? 'inline-flex' : 'none';
+    meta.textContent = raw
+      ? `${visible} of ${total} magic number${total === 1 ? '' : 's'} shown`
+      : `${total} magic number${total === 1 ? '' : 's'}`;
+    empty.style.display = raw && visible === 0 && total > 0 ? 'block' : 'none';
+    if (raw && visible === 0 && total > 0) empty.textContent = `No magic numbers match “${raw}”. Try part of the number or current EA name.`;
+  };
+  search.addEventListener('input', applySearch);
+  search.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const first = forms.find((f) => f.style.display !== 'none');
+    if (!first) return;
+    e.preventDefault();
+    const input = first.querySelector('input[name=name]');
+    input.focus();
+    input.select();
+  });
+  clear.addEventListener('click', () => { search.value = ''; applySearch(); search.focus(); });
+  forms.forEach((f) => f.querySelector('input[name=name]').addEventListener('input', () => { if (search.value.trim()) applySearch(); }));
+  if (focusMagic) search.value = String(focusMagic);
+  applySearch();
   body.querySelectorAll('form.ea-row').forEach((f) => f.addEventListener('submit', async (e) => {
     e.preventDefault();
     const magic = f.dataset.magic;
@@ -1415,11 +1464,13 @@ async function openEANames(focusMagic) {
       const r = await request(`/ea-names/${magic}`, { method: 'PUT', body: { ea_name: f.name.value, color: f.color.value } });
       f.name.value = r.ea_name === `EA #${magic}` ? '' : r.ea_name;
       toast(`Magic #${magic} → ${r.ea_name}`);
+      if (search.value.trim()) applySearch();
       refreshDashboard();
     } catch (err) { if (!(err instanceof AuthError)) toast(err.message, 'error'); }
   }));
   const focused = body.querySelector('.row-focus');
   if (focused) { focused.scrollIntoView({ block: 'center' }); focused.querySelector('input[name=name]').focus(); }
+  else if (total > 0) search.focus();
 }
 
 // ─── PROFILES ───
