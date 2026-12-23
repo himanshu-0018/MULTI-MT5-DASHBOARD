@@ -9,23 +9,71 @@ function normalizeDate(dateStr) {
     return dateStr.replace(/\./g, '-').trim();
 }
 
-// Auto-detected names sometimes include a per-magic layer/instance code:
-// "HODL My Leash L1", "HODL My Leash L2", "Legacy S3", "Legacy S26".
-// They belong to the same EA, so the auto-naming feed strips a trailing
-// L/S+number code before matching or storing it. Timeframe suffixes like M15/M30
-// are preserved. Manual names set on the dashboard never pass through this function.
-function normalizeEaName(raw) {
-    const input = String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!input) return '';
-    let name = input;
-    while (true) {
-        const match = /^(.+?)(?:[\s_-]*\(\s*[LS]\s*\d+\s*\)|[\s_-]*\[\s*[LS]\s*\d+\s*\]|[\s_-]+[LS]\s*\d+)$/i.exec(name);
-        if (!match) break;
-        const base = match[1].replace(/[\s_-]+$/, '').trim();
-        if (base.length < 2) break;
-        name = base;
+// Auto-detected EA comments may append an instance code ("HODL My Leash L1",
+// "Legacy S3", a future "MyEA (Run 2)"). These helpers only propose a base name;
+// canonicalEaNameMap() collapses names only when several detected names share it.
+// A lone name is never shortened, and manual names are never rewritten.
+function cleanEaLabel(raw) {
+    return String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function trimInstanceSeparators(name) {
+    return name.replace(/[\s._#:-]+$/, '').trim();
+}
+function instanceBaseName(raw) {
+    const s = cleanEaLabel(raw);
+    if (s.length < 4) return s;
+
+    if (s.endsWith(')') || s.endsWith(']')) {
+        const match = /^(.*?)[\s._#:-]*[\(\[]\s*([^()\[\]]+?)\s*[\)\]]$/.exec(s);
+        if (match) {
+            const token = match[2];
+            if (token.length <= 24 && /\d/.test(token) && /^[#A-Za-z0-9 ._-]+$/.test(token)) {
+                const base = trimInstanceSeparators(match[1]);
+                if (base.length >= 2) return base;
+            }
+        }
+        return s;
     }
-    return name;
+
+    const separated = /^(.*?)[\s._#:-]+(#?[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)$/.exec(s);
+    if (separated && /\d/.test(separated[2])) {
+        const base = trimInstanceSeparators(separated[1]);
+        if (base.length >= 2) return base;
+    }
+
+    const attached = /^(.*?)(\d+(?:\.\d+)*)$/.exec(s);
+    if (attached) {
+        const base = trimInstanceSeparators(attached[1]);
+        if (base.length >= 2) return base;
+    }
+    return s;
+}
+function canonicalEaNameMap(rawNames) {
+    const entries = new Map();
+    for (const raw of rawNames) {
+        const clean = cleanEaLabel(raw);
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (!entries.has(key)) entries.set(key, { key, raw: clean, base: instanceBaseName(clean), baseKey: instanceBaseName(clean).toLowerCase() });
+    }
+
+    const clusters = new Map();
+    for (const entry of entries.values()) {
+        if (!clusters.has(entry.baseKey)) clusters.set(entry.baseKey, []);
+        clusters.get(entry.baseKey).push(entry);
+    }
+
+    const canonicalByRaw = new Map();
+    for (const entry of entries.values()) canonicalByRaw.set(entry.key, entry.raw);
+    for (const [baseKey, members] of clusters) {
+        if (members.length < 2 || !members.some((m) => m.key !== baseKey)) continue;
+        const anchor = members.find((m) => m.key === baseKey);
+        const chosen = anchor || members.slice().sort((a, b) => a.raw.length - b.raw.length || a.raw.localeCompare(b.raw))[0];
+        const canonical = anchor ? anchor.raw : instanceBaseName(chosen.raw);
+        if (canonical.length < 2) continue;
+        for (const member of members) canonicalByRaw.set(member.key, canonical);
+    }
+    return canonicalByRaw;
 }
 
 const DAY = (col) => `substr(REPLACE(${col}, '.', '-'), 1, 10)`;
@@ -328,12 +376,45 @@ router.post('/slippage/sync', (req, res) => {
             const updateName = db.prepare("UPDATE ea_registry SET ea_name = ?, name_source = 'auto' WHERE magic_number = ?");
             const ensureMagic = db.prepare("INSERT OR IGNORE INTO ea_registry (magic_number, ea_name, name_source) VALUES (?, ?, 'default')");
 
-            // Only default or previously auto-detected names are changed here. A name typed
-            // by the user on the dashboard is never overwritten by the MT5 terminal.
+            // Build adaptive clusters from the incoming feed plus existing real names. Including
+            // registry names lets variants discovered on different accounts (each Inspector
+            // instance uploads one account) converge on the same base. Default placeholders
+            // like "EA #12345" are never used as naming evidence.
+            const registryRows = db.prepare('SELECT magic_number, ea_name, name_source FROM ea_registry').all();
+            const evidence = registryRows
+                .filter((r) => r.name_source !== 'default' && r.ea_name && r.ea_name !== `EA #${r.magic_number}` && r.ea_name !== 'Unknown EA')
+                .map((r) => r.ea_name);
+            const incoming = [];
             for (const item of names) {
                 const magic = Number(item && item.magic_number);
                 if (!Number.isSafeInteger(magic) || magic === 0) continue;
-                const detected = normalizeEaName(item && item.ea_name).slice(0, 60);
+                const raw = cleanEaLabel(item && item.ea_name).slice(0, 120);
+                if (!raw) continue;
+                incoming.push({ magic, raw });
+                evidence.push(raw);
+            }
+            const canonicalByRaw = canonicalEaNameMap(evidence);
+            const canonicalFor = (raw) => {
+                const label = cleanEaLabel(raw);
+                return canonicalByRaw.get(label.toLowerCase()) || label;
+            };
+
+            // Converge existing auto-named rows when enough sibling evidence exists, even
+            // if that row's own account has not uploaded yet.
+            for (const row of registryRows) {
+                if (row.name_source !== 'auto') continue;
+                const mergedName = canonicalFor(row.ea_name).slice(0, 60);
+                if (mergedName && mergedName !== row.ea_name) {
+                    updateName.run(mergedName, row.magic_number);
+                    counts.names_updated++;
+                }
+            }
+
+            // Only default or previously auto-detected names are changed here. A name typed
+            // by the user on the dashboard is never overwritten by the MT5 terminal.
+            for (const entry of incoming) {
+                const magic = entry.magic;
+                const detected = canonicalFor(entry.raw).slice(0, 60);
                 if (!detected) continue;
                 const existing = findName.get(magic);
                 if (!existing) {

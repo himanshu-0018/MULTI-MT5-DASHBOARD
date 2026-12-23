@@ -21,7 +21,7 @@
 //  uses the names to replace placeholder "EA #<magic>" labels.
 //+------------------------------------------------------------------+
 #property copyright "Slippage Inspector"
-#property version   "2.13"
+#property version   "2.14"
 #property description "Whole-trade slippage inspector: full-chart panel, expert list on the left,"
 #property description "one row per trade with the combined entry+exit execution slippage,"
 #property description "merged by EA name and optionally shared with the MT5 dashboard."
@@ -273,11 +273,7 @@ int SrcBit(const int src)
    return(1 << src);
 }
 
-// Some EAs append a layer/instance code to a magic's comment: "HODL My Leash L1",
-// "... L2", "Legacy S3", "Legacy S26". They are one EA, so drop a trailing
-// L/S+number instance code (optionally bracketed or after a space/_/- separator)
-// before grouping. Timeframe suffixes such as M15/M30 are deliberately preserved.
-string NormalizeEaName(const string raw)
+string CleanEaLabel(const string raw)
 {
    string s = raw;
    StringReplace(s, "\t", " ");
@@ -287,62 +283,117 @@ string NormalizeEaName(const string raw)
    StringTrimRight(s);
    while(StringFind(s, "  ") >= 0)
       StringReplace(s, "  ", " ");
+   return s;
+}
 
+bool InstanceSeparator(const ushort ch)
+{
+   return(ch == 32 || ch == 46 || ch == 95 || ch == 35 || ch == 45 || ch == 58); // space . _ # - :
+}
+
+void TrimInstanceSeparators(string &s)
+{
+   StringTrimRight(s);
+   while(StringLen(s) > 0)
+   {
+      int last = StringLen(s) - 1;
+      if(!InstanceSeparator(StringGetCharacter(s, last))) break;
+      s = StringSubstr(s, 0, last);
+      StringTrimRight(s);
+   }
+}
+
+bool IsInstanceToken(const string token)
+{
+   int n = StringLen(token);
+   if(n < 1 || n > 24) return false;
+   string low = token;
+   StringToLower(low);
+   bool hasDigit = false;
+   for(int i = 0; i < n; i++)
+   {
+      ushort ch = StringGetCharacter(low, i);
+      if(ch >= 48 && ch <= 57) { hasDigit = true; continue; }
+      if((ch >= 97 && ch <= 122) || ch == 32 || ch == 46 || ch == 45 || ch == 95 || ch == 35) continue;
+      return false;
+   }
+   return hasDigit;
+}
+
+// Candidate base after removing one trailing instance-style token that contains a
+// digit: "Foo L1", "Foo S26", "Foo (Run 2)", "Foo_v3", "Foo2". This is only a
+// candidate. MergeAutoInstanceGroups() acts on it only when multiple names agree.
+string InstanceBaseName(const string raw)
+{
+   string s = CleanEaLabel(raw);
    int n = StringLen(s);
    if(n < 4) return s;
    string low = s;
    StringToLower(low);
 
-   int end = n - 1;
-   while(end >= 0 && StringGetCharacter(low, end) == 32) end--;
-   bool closedBracket = false;
-   ushort opening = 0;
-   if(end >= 0)
+   ushort last = StringGetCharacter(low, n - 1);
+   if(last == 41 || last == 93) // ')' or ']'
    {
-      ushort last = StringGetCharacter(low, end);
-      if(last == 41 || last == 93) // ')' or ']'
+      ushort opening = (last == 41) ? 40 : 91;
+      int op = n - 2;
+      while(op >= 0 && StringGetCharacter(low, op) != opening) op--;
+      if(op > 0)
       {
-         closedBracket = true;
-         opening = (last == 41) ? 40 : 91; // '(' or '['
-         end--;
+         string token = StringSubstr(s, op + 1, n - op - 2);
+         if(IsInstanceToken(token))
+         {
+            string base = StringSubstr(s, 0, op);
+            TrimInstanceSeparators(base);
+            if(StringLen(base) >= 2) return base;
+         }
       }
+      return s;
    }
 
-   int digitEnd = end;
-   while(end >= 0)
+   int p = n - 1;
+   bool hasDigit = false;
+   while(p >= 0)
    {
-      ushort ch = StringGetCharacter(low, end);
-      if(ch >= 48 && ch <= 57) end--;
+      ushort ch = StringGetCharacter(low, p);
+      if((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 46 || ch == 35)
+      {
+         if(ch >= 48 && ch <= 57) hasDigit = true;
+         p--;
+      }
       else break;
    }
-   if(end == digitEnd) return s; // no trailing number
+   if(!hasDigit) return s;
 
-   while(end >= 0 && StringGetCharacter(low, end) == 32) end--;
-   if(end < 0) return s;
-   ushort codeLetter = StringGetCharacter(low, end);
-   if(codeLetter != 108 && codeLetter != 115) return s; // L or S instance code only
-   end--;
-
-   if(closedBracket)
+   int q = p;
+   while(q >= 0 && InstanceSeparator(StringGetCharacter(low, q))) q--;
+   if(q < p)
    {
-      if(end < 0 || StringGetCharacter(low, end) != opening) return s;
-      end--;
+      string base = StringSubstr(s, 0, q + 1);
+      TrimInstanceSeparators(base);
+      if(StringLen(base) >= 2) return base;
+      return s;
    }
 
-   int sepEnd = end;
-   while(end >= 0)
+   // Directly attached numeric suffix only: "MyEA2" -> candidate "MyEA".
+   q = n - 1;
+   bool attachedDigits = false;
+   while(q >= 0)
    {
-      ushort ch = StringGetCharacter(low, end);
-      if(ch == 32 || ch == 45 || ch == 95) end--; // space, '-' or '_'
+      ushort ch = StringGetCharacter(low, q);
+      if((ch >= 48 && ch <= 57) || ch == 46)
+      {
+         if(ch >= 48 && ch <= 57) attachedDigits = true;
+         q--;
+      }
       else break;
    }
-   if(!closedBracket && end == sepEnd) return s; // e.g. "SymbolL1" without a separator
-
-   int baseLen = end + 1;
-   if(baseLen < 2) return s;
-   string base = StringSubstr(s, 0, baseLen);
-   StringTrimRight(base);
-   return base;
+   if(attachedDigits)
+   {
+      string base = StringSubstr(s, 0, q + 1);
+      TrimInstanceSeparators(base);
+      if(StringLen(base) >= 2) return base;
+   }
+   return s;
 }
 
 string CleanComment(const string raw)
@@ -364,7 +415,7 @@ string CleanComment(const string raw)
    if(StringFind(l, "so ") == 0)    return "";
    if(StringFind(l, "so:") == 0)    return "";
 
-   return NormalizeEaName(s);
+   return CleanEaLabel(s);
 }
 
 //+------------------------------------------------------------------+
@@ -550,6 +601,89 @@ int FindOrAddGroup(const long magic, const string cc)
    g_groups[n].count       = 0;
    AddMagicToGroup(n, magic);
    return n;
+}
+
+// Adaptive auto-merge: compare every detected name's candidate base. A suffix is
+// removed only when at least two distinct raw names belong to that same base
+// (or the exact base name exists alongside a suffixed variant). A single name is
+// never shortened, so e.g. a future "GEDIYA M30" with no sibling stays intact.
+void MergeAutoInstanceGroups()
+{
+   string targets[];
+   ArrayResize(targets, 0);
+
+   for(int i = 0; i < ArraySize(g_groups); i++)
+   {
+      if(g_groups[i].comment == "") continue;
+      string base = InstanceBaseName(g_groups[i].comment);
+      string baseKey = NameKey(base);
+      bool listed = false;
+      for(int k = 0; k < ArraySize(targets); k++)
+         if(targets[k] == baseKey) { listed = true; break; }
+      if(listed) continue;
+
+      int rawCount = 0;
+      bool hasVariant = false;
+      for(int j = 0; j < ArraySize(g_groups); j++)
+      {
+         if(g_groups[j].comment == "") continue;
+         string cj = InstanceBaseName(g_groups[j].comment);
+         if(NameKey(cj) != baseKey) continue;
+         rawCount++;
+         if(NameKey(g_groups[j].comment) != baseKey) hasVariant = true;
+      }
+      if(rawCount >= 2 && hasVariant)
+      {
+         int t = ArraySize(targets);
+         ArrayResize(targets, t + 1);
+         targets[t] = baseKey;
+      }
+   }
+
+   for(int t = 0; t < ArraySize(targets); t++)
+   {
+      string wanted = targets[t];
+      int keep = -1;
+      string canonical = "";
+
+      // Prefer an already-unadorned name ("Legacy") as the display spelling.
+      for(int i = 0; i < ArraySize(g_groups); i++)
+      {
+         if(g_groups[i].comment != "" && NameKey(g_groups[i].comment) == wanted)
+         {
+            keep = i;
+            canonical = g_groups[i].comment;
+            break;
+         }
+      }
+      if(keep < 0)
+      {
+         for(int i = 0; i < ArraySize(g_groups); i++)
+         {
+            if(g_groups[i].comment == "") continue;
+            string candidate = InstanceBaseName(g_groups[i].comment);
+            if(NameKey(candidate) == wanted)
+            {
+               keep = i;
+               canonical = candidate;
+               break;
+            }
+         }
+      }
+      if(keep < 0) continue;
+
+      g_groups[keep].comment = canonical;
+      g_groups[keep].key = NameKey(canonical);
+
+      // Merge every other suffix variant into the chosen group, removing its duplicate.
+      for(int j = ArraySize(g_groups) - 1; j >= 0; j--)
+      {
+         if(j == keep || g_groups[j].comment == "") continue;
+         string candidate = InstanceBaseName(g_groups[j].comment);
+         if(NameKey(candidate) != wanted) continue;
+         keep = MergeGroups(keep, j);
+      }
+   }
 }
 
 bool GroupLess(const int a, const int b)
@@ -2156,12 +2290,18 @@ void ScanHistory()
 
    // Include live-only magics before fixing the group index of every deal.
    AddLiveGroups();
+   MergeAutoInstanceGroups();
    for(int i = 0; i < ArraySize(g_deals); i++)
    {
       int gi = -1;
       if(g_deals[i].magic != 0) gi = FindGroupByMagic(g_deals[i].magic);
-      else if(g_deals[i].cc != "") gi = FindGroupByName(g_deals[i].cc);
-      if(gi < 0) gi = FindOrAddGroup(g_deals[i].magic, g_deals[i].cc);
+      else if(g_deals[i].cc != "")
+      {
+         gi = FindGroupByName(g_deals[i].cc);
+         if(gi < 0) gi = FindGroupByName(InstanceBaseName(g_deals[i].cc));
+      }
+      if(gi < 0)
+         gi = FindOrAddGroup(g_deals[i].magic, (g_deals[i].magic == 0) ? InstanceBaseName(g_deals[i].cc) : g_deals[i].cc);
       g_deals[i].gid = gi;
    }
 
