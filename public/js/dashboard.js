@@ -277,6 +277,9 @@ async function refreshDashboard(spin = false) {
     if (tmState.open && tmState.ea) {
       const sig = filterSignature();
       if (sig !== tmState.sig) { tmState.sig = sig; loadEATrades(false); }
+      // Slippage Inspector reports asynchronously. Keep the first page fresh so a row's
+      // slippage appears without having to close and reopen Show trades.
+      else if (!tmState.loading && tmState.trades.length <= TM_PAGE) loadEATrades(false);
     }
     // keep an open calendar day in sync with the top filters
     if (dayState.open && dayState.date) {
@@ -1273,7 +1276,7 @@ async function openEATrades(eaName) {
   $('tmPeriodText').textContent = tmPeriodLabel();
   $('tmMeta').textContent = '';
   $('tmStats').innerHTML = '';
-  $('tmBody').innerHTML = '<tr><td colspan="5" class="text-center py-12 text-slate-500">Loading trades…</td></tr>';
+  $('tmBody').innerHTML = '<tr><td colspan="6" class="text-center py-12 text-slate-500">Loading trades…</td></tr>';
   $('tmMore').classList.add('hidden'); $('tmMore').classList.remove('flex');
   const m = $('tradesModal'); m.classList.remove('hidden'); m.classList.add('flex');
   document.body.classList.add('modal-open');
@@ -1299,7 +1302,7 @@ async function loadEATrades(append) {
   } catch (e) {
     if (!(e instanceof AuthError)) {
       toast(e.message, 'error');
-      if (!append) $('tmBody').innerHTML = `<tr><td colspan="5" class="text-center py-12 text-rose-300">${esc(e.message)}</td></tr>`;
+      if (!append) $('tmBody').innerHTML = `<tr><td colspan="6" class="text-center py-12 text-rose-300">${esc(e.message)}</td></tr>`;
     }
   } finally { tmState.loading = false; lucide.createIcons(); }
 }
@@ -1314,10 +1317,31 @@ function renderTradesStats(t) {
     <div class="tm-stat" data-testid="ea-trades-stat-win-rate"><span class="tm-stat-label">Win Rate</span><span class="tm-stat-value ${wr >= 50 ? 'text-emerald-400' : 'text-rose-400'}">${wr.toFixed(1)}%</span></div>`;
 }
 
+// Slippage reported by SlippageInspector.mq5. Positive = better fill than the reference,
+// negative = worse fill (the same sign convention as its chart panel).
+function tradeSlippageCell(t, i) {
+  const testid = `ea-trade-slippage-${i}`;
+  const s = t.slippage;
+  if (!s) {
+    return `<td class="text-right"><span class="tm-slip tm-slip-none" data-testid="${testid}" title="Not reported yet by Slippage Inspector">—</span></td>`;
+  }
+  const pts = Number(s.points), cost = Number(s.cost);
+  if (s.status !== 'ok' || s.points == null || s.cost == null || !Number.isFinite(pts) || !Number.isFinite(cost)) {
+    return `<td class="text-right"><span class="tm-slip tm-slip-na" data-testid="${testid}" title="Slippage Inspector could not reconstruct a reliable reference price for this trade">N/A</span></td>`;
+  }
+  const points = Math.abs(pts) < 0.05 ? 0 : pts;
+  const money = Math.abs(cost) < 0.005 ? 0 : cost;
+  const tone = !points && !money ? 'flat' : (points || money) > 0 ? 'good' : 'bad';
+  const pointsText = `${points > 0 ? '+' : ''}${points.toFixed(1)} pts`;
+  const costText = !money ? '$0.00' : formatUSD(money);
+  const title = `Whole-position slippage reported by Slippage Inspector • reference: ${s.source || 'n/a'} • positive = better fill, negative = worse fill`;
+  return `<td class="text-right"><span class="tm-slip tm-slip-${tone}" data-testid="${testid}" title="${esc(title)}"><span>${pointsText}</span><span class="tm-slip-cost">${costText}</span></span></td>`;
+}
+
 function renderTradesRows() {
   const tb = $('tmBody');
   if (!tmState.trades.length) {
-    tb.innerHTML = `<tr><td colspan="5" class="text-center py-12 text-slate-500">No closed trades for this EA in <span class="text-slate-300">${esc(tmPeriodLabel())}</span></td></tr>`;
+    tb.innerHTML = `<tr><td colspan="6" class="text-center py-12 text-slate-500">No closed trades for this EA in <span class="text-slate-300">${esc(tmPeriodLabel())}</span></td></tr>`;
     return;
   }
   tb.innerHTML = tmState.trades.map((t, i) => {
@@ -1329,6 +1353,7 @@ function renderTradesRows() {
       <td class="font-mono text-slate-300">${(Number(t.volume) || 0).toFixed(2)}</td>
       <td class="font-mono text-slate-300">${fmtDate(t.open_time)}</td>
       <td class="font-mono text-slate-300">${fmtDate(t.close_time)}</td>
+      ${tradeSlippageCell(t, i)}
       <td class="text-right"><span class="tm-pnl ${win ? 'tm-pnl-win' : 'tm-pnl-loss'}" data-testid="ea-trade-pnl-${i}">${formatUSD(net)}</span></td></tr>`;
   }).join('');
 }

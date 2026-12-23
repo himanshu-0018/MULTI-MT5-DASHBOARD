@@ -47,6 +47,7 @@ app.listen(PORT, () => {
     console.log('====================================================');
     console.log(`   📊 Dashboard : http://localhost:${PORT}`);
     console.log(`   📡 EA API    : http://localhost:${PORT}/api/ea/sync`);
+    console.log(`   📉 Slippage  : http://localhost:${PORT}/api/slippage/sync`);
     console.log('====================================================');
     console.log('');
 });

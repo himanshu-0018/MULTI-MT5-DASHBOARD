@@ -163,6 +163,7 @@ function initDB() {
             ea_name TEXT DEFAULT 'Unknown EA',
             description TEXT DEFAULT '',
             color TEXT DEFAULT '#3b82f6',
+            name_source TEXT NOT NULL DEFAULT 'default',
             created_at TEXT DEFAULT (datetime('now'))
         )
     `);
@@ -238,9 +239,34 @@ function initDB() {
         )
     `);
 
+    // TABLE 12: SLIPPAGE REPORTED BY SLIPPAGE INSPECTOR (one row per closing deal ticket)
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS trade_slippage (
+            account_number TEXT NOT NULL,
+            ticket TEXT NOT NULL,
+            position_id TEXT DEFAULT '',
+            magic_number INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'na',
+            slippage_points REAL,
+            slippage_cost REAL,
+            source TEXT DEFAULT '',
+            updated_at TEXT DEFAULT (datetime('now')),
+            PRIMARY KEY (account_number, ticket)
+        )
+    `);
+
     // Broker clock offset vs UTC (minutes) so samples line up with MT5 trade times
     if (!db.prepare('PRAGMA table_info(known_accounts)').all().some((c) => c.name === 'time_offset_min')) {
         db.exec('ALTER TABLE known_accounts ADD COLUMN time_offset_min INTEGER');
+    }
+
+    // Existing registries did not record whether a name was typed by the user or auto-generated.
+    // Default "EA #..." names stay eligible for automatic naming by Slippage Inspector.
+    if (!db.prepare('PRAGMA table_info(ea_registry)').all().some((c) => c.name === 'name_source')) {
+        db.exec("ALTER TABLE ea_registry ADD COLUMN name_source TEXT NOT NULL DEFAULT 'default'");
+        db.exec(`UPDATE ea_registry SET name_source = CASE
+            WHEN ea_name = 'EA #' || magic_number OR ea_name = 'Unknown EA' THEN 'default'
+            ELSE 'manual' END`);
     }
 
     // ─── INDEXES ───
@@ -254,6 +280,7 @@ function initDB() {
         CREATE INDEX IF NOT EXISTS idx_open_account ON open_positions(account_number);
         CREATE INDEX IF NOT EXISTS idx_pending_account ON pending_orders(account_number);
         CREATE INDEX IF NOT EXISTS idx_registry_name ON ea_registry(ea_name);
+        CREATE INDEX IF NOT EXISTS idx_slippage_position ON trade_slippage(account_number, position_id);
     `);
 
     copyLegacy(renamed);

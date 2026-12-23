@@ -315,7 +315,7 @@
   <!-- ═══ EA TRADES MODAL (closed-trade history of one EA, for the selected period) ═══ -->
   <div id="tradesModal" class="fixed inset-0 z-[85] hidden items-center justify-center p-3 sm:p-5" data-testid="ea-trades-modal">
     <div class="absolute inset-0 bg-black/75 backdrop-blur-sm" data-tm-close="1"></div>
-    <div class="tm-card glass gradient-border rounded-2xl w-full max-w-4xl relative flex flex-col max-h-[90vh]">
+    <div class="tm-card glass gradient-border rounded-2xl w-full max-w-5xl relative flex flex-col max-h-[90vh]">
       <div class="flex items-center justify-between gap-3 px-5 sm:px-6 pt-5 pb-4 border-b border-white/5">
         <h3 id="tmTitle" data-testid="ea-trades-title" class="font-display text-base sm:text-lg font-bold text-white truncate">Trades</h3>
         <button type="button" class="icon-btn shrink-0" data-tm-close="1" data-testid="ea-trades-close-button" title="Close"><i data-lucide="x" class="w-4 h-4"></i></button>
@@ -328,7 +328,7 @@
         <span id="tmMeta" class="text-[11px] text-slate-500 font-mono"></span>
       </div>
       <div id="tmStats" class="grid grid-cols-2 sm:grid-cols-4 gap-3 px-5 sm:px-6 pt-4"></div>
-      <div class="flex-1 overflow-y-auto px-5 sm:px-6 pb-6 pt-4">
+      <div class="flex-1 overflow-auto px-5 sm:px-6 pb-6 pt-4">
         <table class="tm-table w-full text-left whitespace-nowrap">
           <thead>
             <tr>
@@ -336,6 +336,7 @@
               <th>Lots</th>
               <th>Open time</th>
               <th>Close time</th>
+              <th class="text-right">Slippage</th>
               <th class="rounded-r-lg text-right">Final P&amp;L</th>
             </tr>
           </thead>

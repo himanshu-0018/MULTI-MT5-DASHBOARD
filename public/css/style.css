@@ -265,6 +265,14 @@ body.modal-open { overflow: hidden; }
 .tm-pnl-win { color: #6ee7b7; background: rgba(52,211,153,0.14); border: 1px solid rgba(52,211,153,0.35); }
 .tm-pnl-loss { color: #fda4af; background: rgba(251,113,133,0.14); border: 1px solid rgba(251,113,133,0.35); }
 
+/* slippage reported by SlippageInspector.mq5 */
+.tm-slip { display: inline-flex; align-items: baseline; justify-content: flex-end; gap: 6px; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 700; }
+.tm-slip-good { color: #6ee7b7; }
+.tm-slip-bad { color: #fda4af; }
+.tm-slip-flat, .tm-slip-none { color: #94a3b8; }
+.tm-slip-na { color: #fbbf24; font-size: 10px; letter-spacing: .06em; }
+.tm-slip-cost { font-size: 10.5px; font-weight: 600; opacity: .8; }
+
 /* ═══════════════════════════════════════════════════════════════════
    CALENDAR — month heatmap, weekly P&L, day drill-down
    ═══════════════════════════════════════════════════════════════════ */

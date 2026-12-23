@@ -277,6 +277,122 @@ router.post('/ea/sync', (req, res) => {
     }
 });
 
+// ==========================================
+// 📥 1b. SLIPPAGE INSPECTOR SYNC (called by SlippageInspector.mq5 — public, like /ea/sync)
+// Accepts whole-trade slippage keyed by the closing deal ticket(s), plus detected EA names.
+// ==========================================
+const SLIPPAGE_MAX_TRADES = 5000;
+
+router.post('/slippage/sync', (req, res) => {
+    try {
+        const body = req.body || {};
+        const account = String(body.account_number ?? '').trim();
+        if (!account || account.length > 64) {
+            return res.status(400).json({ success: false, error: 'Missing or invalid account_number' });
+        }
+        const names = Array.isArray(body.ea_names) ? body.ea_names : [];
+        const trades = Array.isArray(body.trades) ? body.trades : [];
+        if (trades.length > SLIPPAGE_MAX_TRADES) {
+            return res.status(413).json({ success: false, error: `At most ${SLIPPAGE_MAX_TRADES} trades per upload` });
+        }
+
+        const counts = { tickets: 0, trades: 0, names_created: 0, names_updated: 0, names_kept: 0 };
+        const sync = db.transaction(() => {
+            const findName = db.prepare('SELECT ea_name, name_source FROM ea_registry WHERE magic_number = ?');
+            const canonicalName = db.prepare(`
+                SELECT ea_name FROM ea_registry
+                WHERE lower(ea_name) = lower(?) AND ea_name <> ('EA #' || magic_number)
+                ORDER BY CASE name_source WHEN 'manual' THEN 0 ELSE 1 END, id
+                LIMIT 1
+            `);
+            const insertName = db.prepare("INSERT INTO ea_registry (magic_number, ea_name, name_source) VALUES (?, ?, 'auto')");
+            const updateName = db.prepare("UPDATE ea_registry SET ea_name = ?, name_source = 'auto' WHERE magic_number = ?");
+            const ensureMagic = db.prepare("INSERT OR IGNORE INTO ea_registry (magic_number, ea_name, name_source) VALUES (?, ?, 'default')");
+
+            // Only default or previously auto-detected names are changed here. A name typed
+            // by the user on the dashboard is never overwritten by the MT5 terminal.
+            for (const item of names) {
+                const magic = Number(item && item.magic_number);
+                if (!Number.isSafeInteger(magic) || magic === 0) continue;
+                const detected = String((item && item.ea_name) || '')
+                    .replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+                if (!detected) continue;
+                const existing = findName.get(magic);
+                if (!existing) {
+                    const canonical = canonicalName.get(detected);
+                    insertName.run(magic, canonical ? canonical.ea_name : detected);
+                    counts.names_created++;
+                } else if (existing.name_source === 'manual') {
+                    counts.names_kept++;
+                } else {
+                    const canonical = canonicalName.get(detected);
+                    const finalName = canonical ? canonical.ea_name : detected;
+                    if (existing.ea_name !== finalName || existing.name_source !== 'auto') {
+                        updateName.run(finalName, magic);
+                        counts.names_updated++;
+                    }
+                }
+            }
+
+            const upsertSlippage = db.prepare(`
+                INSERT INTO trade_slippage (
+                    account_number, ticket, position_id, magic_number, status,
+                    slippage_points, slippage_cost, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(account_number, ticket) DO UPDATE SET
+                    position_id = excluded.position_id,
+                    magic_number = excluded.magic_number,
+                    status = excluded.status,
+                    slippage_points = excluded.slippage_points,
+                    slippage_cost = excluded.slippage_cost,
+                    source = excluded.source,
+                    updated_at = datetime('now')
+            `);
+
+            for (const item of trades) {
+                if (!item || typeof item !== 'object') continue;
+                const rawTickets = Array.isArray(item.tickets) ? item.tickets : (item.ticket !== undefined ? [item.ticket] : []);
+                const tickets = [...new Set(rawTickets.map((t) => String(t || '').trim()).filter((t) => t && t.length <= 64))];
+                if (!tickets.length) continue;
+
+                const rawMagic = Number(item.magic_number);
+                const magic = Number.isSafeInteger(rawMagic) ? rawMagic : 0;
+                if (magic > 0) ensureMagic.run(magic, `EA #${magic}`);
+                const positionId = String(item.position_id ?? '').trim().slice(0, 64);
+                let status = item.status !== undefined ? (item.status === 'ok' ? 'ok' : 'na') : (item.ok === true ? 'ok' : 'na');
+                const points = Number(item.slippage_points);
+                const cost = Number(item.slippage_cost);
+                if (!Number.isFinite(points) || !Number.isFinite(cost)) status = 'na';
+                const source = String(item.source || '').replace(/[^\w .:+\/-]/g, '').trim().slice(0, 24);
+                const storedPoints = status === 'ok' ? points : null;
+                const storedCost = status === 'ok' ? cost : null;
+
+                for (const ticket of tickets) {
+                    upsertSlippage.run(account, ticket, positionId, magic, status, storedPoints, storedCost, source);
+                    counts.tickets++;
+                }
+                counts.trades++;
+            }
+        });
+        sync();
+
+        return res.json({
+            success: true,
+            account_number: account,
+            trades_received: counts.trades,
+            tickets_stored: counts.tickets,
+            ea_names: {
+                created: counts.names_created,
+                updated: counts.names_updated,
+                kept_manual: counts.names_kept
+            }
+        });
+    } catch (err) {
+        console.error('Error during slippage sync:', err);
+        return res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 const STALE_SECONDS = 30; // terminals with no sync for 30s are deleted (EA syncs every 5s)
 
 // EA names, profiles, share links and floating P&L history (equity DD) are kept — only live/trade data is removed
@@ -395,7 +511,7 @@ function rangeFilter(req, col) {
 
 function eaNameMap() {
     const map = {};
-    db.prepare('SELECT magic_number, ea_name, color FROM ea_registry').all().forEach((r) => { map[r.magic_number] = r; });
+    db.prepare('SELECT magic_number, ea_name, color, name_source FROM ea_registry').all().forEach((r) => { map[r.magic_number] = r; });
     return map;
 }
 function nameOf(map, magic) {
@@ -614,8 +730,12 @@ router.get('/ea-trades', (req, res) => {
             SELECT
                 t.ticket, t.account_number, t.symbol, t.trade_type, t.volume,
                 t.open_price, t.close_price, t.open_time, t.close_time,
-                t.profit, t.commission, t.swap, t.net_profit, t.comment
+                t.profit, t.commission, t.swap, t.net_profit, t.comment,
+                s.status AS slip_status, s.slippage_points AS slip_points,
+                s.slippage_cost AS slip_cost, s.source AS slip_source
             FROM trades t
+            LEFT JOIN trade_slippage s
+                ON s.account_number = t.account_number AND s.ticket = t.ticket
             WHERE 1=1 ${f.sql} ${r.sql}
             ORDER BY REPLACE(t.close_time, '.', '-') DESC, t.id DESC
             LIMIT ? OFFSET ?
@@ -646,13 +766,19 @@ router.get('/ea-trades', (req, res) => {
             total,
             limit,
             offset,
-            trades: trades.map((t) => ({
+            trades: trades.map(({ slip_status, slip_points, slip_cost, slip_source, ...t }) => ({
                 ...t,
                 volume: Number(t.volume) || 0,
                 profit: r2(t.profit),
                 commission: r2(t.commission),
                 swap: r2(t.swap),
-                net_profit: r2(t.net_profit)
+                net_profit: r2(t.net_profit),
+                slippage: slip_status ? {
+                    status: slip_status,
+                    points: slip_status === 'ok' ? Number(Number(slip_points).toFixed(4)) : null,
+                    cost: slip_status === 'ok' ? Number(Number(slip_cost).toFixed(4)) : null,
+                    source: slip_source || ''
+                } : null
             }))
         });
     } catch (err) {
@@ -987,7 +1113,11 @@ router.get('/ea-names', auth.requireAdmin, (req, res) => {
     `).all().map((r) => r.magic_number);
     const names = magics.map((m) => {
         const name = nameOf(reg, m);
-        return { magic_number: m, ea_name: name, is_default: name === `EA #${m}`, color: colorFor(name, reg[m] && reg[m].color) };
+        return {
+            magic_number: m, ea_name: name, is_default: name === `EA #${m}`,
+            name_source: reg[m] ? reg[m].name_source : 'default',
+            color: colorFor(name, reg[m] && reg[m].color)
+        };
     });
     res.json({ success: true, names });
 });
@@ -996,17 +1126,21 @@ router.put('/ea-names/:magic', auth.requireAdmin, (req, res) => {
     const magic = Number(req.params.magic);
     if (!Number.isInteger(magic)) return res.status(400).json({ success: false, error: 'Invalid magic number' });
     let name = String((req.body || {}).ea_name || '').trim().slice(0, 60);
-    if (!name) name = `EA #${magic}`;
+    const isDefault = !name;
+    if (isDefault) name = `EA #${magic}`;
     // Reuse exact spelling of an existing name (case-insensitive) so EAs merge reliably
     const existing = db.prepare('SELECT ea_name FROM ea_registry WHERE lower(ea_name) = lower(?) LIMIT 1').get(name);
     if (existing) name = existing.ea_name;
     const color = /^#[0-9a-fA-F]{6}$/.test((req.body || {}).color || '') ? req.body.color : '#3b82f6';
     db.prepare(`
-        INSERT INTO ea_registry (magic_number, ea_name, color) VALUES (?, ?, ?)
-        ON CONFLICT(magic_number) DO UPDATE SET ea_name = excluded.ea_name, color = excluded.color
-    `).run(magic, name, color);
+        INSERT INTO ea_registry (magic_number, ea_name, color, name_source) VALUES (?, ?, ?, ?)
+        ON CONFLICT(magic_number) DO UPDATE SET
+            ea_name = excluded.ea_name, color = excluded.color, name_source = excluded.name_source
+    `).run(magic, name, color, isDefault ? 'default' : 'manual');
     // Keep one colour per merged EA
     if (color !== '#3b82f6') db.prepare('UPDATE ea_registry SET color = ? WHERE ea_name = ?').run(color, name);
+    // A manual rename also protects any auto-named magics merged under that chosen name.
+    if (!isDefault) db.prepare("UPDATE ea_registry SET name_source = 'manual' WHERE ea_name = ?").run(name);
     res.json({ success: true, magic_number: magic, ea_name: name });
 });
 
