@@ -21,7 +21,7 @@
 //  uses the names to replace placeholder "EA #<magic>" labels.
 //+------------------------------------------------------------------+
 #property copyright "Slippage Inspector"
-#property version   "2.10"
+#property version   "2.11"
 #property description "Whole-trade slippage inspector: full-chart panel, expert list on the left,"
 #property description "one row per trade with the combined entry+exit execution slippage,"
 #property description "merged by EA name and optionally shared with the MT5 dashboard."
@@ -273,6 +273,75 @@ int SrcBit(const int src)
    return(1 << src);
 }
 
+// Some EAs append a layer/instance token to every magic's comment:
+// "HODL My Leash L1", "... L2", "... L3". They are one EA, so drop a trailing
+// L<number> (optionally in brackets or after a space/_/- separator) before grouping.
+string NormalizeEaName(const string raw)
+{
+   string s = raw;
+   StringReplace(s, "\t", " ");
+   StringReplace(s, "\r", " ");
+   StringReplace(s, "\n", " ");
+   StringTrimLeft(s);
+   StringTrimRight(s);
+   while(StringFind(s, "  ") >= 0)
+      StringReplace(s, "  ", " ");
+
+   int n = StringLen(s);
+   if(n < 4) return s;
+   string low = s;
+   StringToLower(low);
+
+   int end = n - 1;
+   while(end >= 0 && StringGetCharacter(low, end) == 32) end--;
+   bool closedBracket = false;
+   ushort opening = 0;
+   if(end >= 0)
+   {
+      ushort last = StringGetCharacter(low, end);
+      if(last == 41 || last == 93) // ')' or ']'
+      {
+         closedBracket = true;
+         opening = (last == 41) ? 40 : 91; // '(' or '['
+         end--;
+      }
+   }
+
+   int digitEnd = end;
+   while(end >= 0)
+   {
+      ushort ch = StringGetCharacter(low, end);
+      if(ch >= 48 && ch <= 57) end--;
+      else break;
+   }
+   if(end == digitEnd) return s; // no trailing number
+
+   while(end >= 0 && StringGetCharacter(low, end) == 32) end--;
+   if(end < 0 || StringGetCharacter(low, end) != 108) return s; // lowercase 'l'
+   end--;
+
+   if(closedBracket)
+   {
+      if(end < 0 || StringGetCharacter(low, end) != opening) return s;
+      end--;
+   }
+
+   int sepEnd = end;
+   while(end >= 0)
+   {
+      ushort ch = StringGetCharacter(low, end);
+      if(ch == 32 || ch == 45 || ch == 95) end--; // space, '-' or '_'
+      else break;
+   }
+   if(!closedBracket && end == sepEnd) return s; // e.g. "SymbolL1" without a separator
+
+   int baseLen = end + 1;
+   if(baseLen < 2) return s;
+   string base = StringSubstr(s, 0, baseLen);
+   StringTrimRight(base);
+   return base;
+}
+
 string CleanComment(const string raw)
 {
    string s = raw;
@@ -292,7 +361,7 @@ string CleanComment(const string raw)
    if(StringFind(l, "so ") == 0)    return "";
    if(StringFind(l, "so:") == 0)    return "";
 
-   return s;
+   return NormalizeEaName(s);
 }
 
 //+------------------------------------------------------------------+

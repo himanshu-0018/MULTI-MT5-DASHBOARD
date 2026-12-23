@@ -9,6 +9,24 @@ function normalizeDate(dateStr) {
     return dateStr.replace(/\./g, '-').trim();
 }
 
+// Auto-detected names sometimes include a per-magic layer/instance suffix:
+// "HODL My Leash L1", "HODL My Leash L2". They belong to the same EA, so the
+// auto-naming feed strips a trailing L<number> before matching or storing it.
+// Manual names set on the dashboard never pass through this function.
+function normalizeEaName(raw) {
+    const input = String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!input) return '';
+    let name = input;
+    while (true) {
+        const match = /^(.+?)(?:[\s_-]*\(\s*L\s*\d+\s*\)|[\s_-]*\[\s*L\s*\d+\s*\]|[\s_-]+L\s*\d+)$/i.exec(name);
+        if (!match) break;
+        const base = match[1].replace(/[\s_-]+$/, '').trim();
+        if (base.length < 2) break;
+        name = base;
+    }
+    return name;
+}
+
 const DAY = (col) => `substr(REPLACE(${col}, '.', '-'), 1, 10)`;
 const isYMD = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
 const PALETTE = ['#22d3ee', '#a855f7', '#34d399', '#fbbf24', '#60a5fa', '#fb7185', '#f472b6', '#2dd4bf', '#f97316', '#818cf8'];
@@ -314,8 +332,7 @@ router.post('/slippage/sync', (req, res) => {
             for (const item of names) {
                 const magic = Number(item && item.magic_number);
                 if (!Number.isSafeInteger(magic) || magic === 0) continue;
-                const detected = String((item && item.ea_name) || '')
-                    .replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+                const detected = normalizeEaName(item && item.ea_name).slice(0, 60);
                 if (!detected) continue;
                 const existing = findName.get(magic);
                 if (!existing) {
