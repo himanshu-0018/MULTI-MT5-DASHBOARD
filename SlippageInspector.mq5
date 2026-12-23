@@ -21,7 +21,7 @@
 //  uses the names to replace placeholder "EA #<magic>" labels.
 //+------------------------------------------------------------------+
 #property copyright "Slippage Inspector"
-#property version   "2.12"
+#property version   "2.13"
 #property description "Whole-trade slippage inspector: full-chart panel, expert list on the left,"
 #property description "one row per trade with the combined entry+exit execution slippage,"
 #property description "merged by EA name and optionally shared with the MT5 dashboard."
@@ -275,8 +275,8 @@ int SrcBit(const int src)
 
 // Some EAs append a layer/instance code to a magic's comment: "HODL My Leash L1",
 // "... L2", "Legacy S3", "Legacy S26". They are one EA, so drop a trailing
-// single-letter+number code (optionally bracketed or after a space/_/- separator)
-// before grouping.
+// L/S+number instance code (optionally bracketed or after a space/_/- separator)
+// before grouping. Timeframe suffixes such as M15/M30 are deliberately preserved.
 string NormalizeEaName(const string raw)
 {
    string s = raw;
@@ -320,7 +320,7 @@ string NormalizeEaName(const string raw)
    while(end >= 0 && StringGetCharacter(low, end) == 32) end--;
    if(end < 0) return s;
    ushort codeLetter = StringGetCharacter(low, end);
-   if(codeLetter < 97 || codeLetter > 122) return s; // one trailing ASCII letter: L, S, ...
+   if(codeLetter != 108 && codeLetter != 115) return s; // L or S instance code only
    end--;
 
    if(closedBracket)

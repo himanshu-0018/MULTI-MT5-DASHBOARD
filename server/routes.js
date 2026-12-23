@@ -12,14 +12,14 @@ function normalizeDate(dateStr) {
 // Auto-detected names sometimes include a per-magic layer/instance code:
 // "HODL My Leash L1", "HODL My Leash L2", "Legacy S3", "Legacy S26".
 // They belong to the same EA, so the auto-naming feed strips a trailing
-// single-letter+number code before matching or storing it. Manual names set on
-// the dashboard never pass through this function.
+// L/S+number code before matching or storing it. Timeframe suffixes like M15/M30
+// are preserved. Manual names set on the dashboard never pass through this function.
 function normalizeEaName(raw) {
     const input = String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
     if (!input) return '';
     let name = input;
     while (true) {
-        const match = /^(.+?)(?:[\s_-]*\(\s*[A-Za-z]\s*\d+\s*\)|[\s_-]*\[\s*[A-Za-z]\s*\d+\s*\]|[\s_-]+[A-Za-z]\s*\d+)$/.exec(name);
+        const match = /^(.+?)(?:[\s_-]*\(\s*[LS]\s*\d+\s*\)|[\s_-]*\[\s*[LS]\s*\d+\s*\]|[\s_-]+[LS]\s*\d+)$/i.exec(name);
         if (!match) break;
         const base = match[1].replace(/[\s_-]+$/, '').trim();
         if (base.length < 2) break;
