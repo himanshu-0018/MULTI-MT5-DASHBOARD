@@ -1121,7 +1121,7 @@ async function openDayTrades(date) {
   $('cdSub').textContent = 'Trades closed on this day';
   $('cdStats').innerHTML = '';
   $('cdEAs').innerHTML = '';
-  $('cdBody').innerHTML = '<tr><td colspan="10" class="text-center py-12 text-slate-500">Loading trades…</td></tr>';
+  $('cdBody').innerHTML = '<tr><td colspan="11" class="text-center py-12 text-slate-500">Loading trades…</td></tr>';
   $('cdFooter').textContent = '—';
   const m = $('dayTradesModal'); m.classList.remove('hidden'); m.classList.add('flex');
   document.body.classList.add('modal-open');
@@ -1179,7 +1179,7 @@ function renderDayTrades() {
 
   const body = $('cdBody');
   if (!sorted.length) {
-    body.innerHTML = '<tr><td colspan="10" class="text-center py-12 text-slate-500">No trades were closed on this day.</td></tr>';
+    body.innerHTML = '<tr><td colspan="11" class="text-center py-12 text-slate-500">No trades were closed on this day.</td></tr>';
   } else {
     body.innerHTML = sorted.map((x, i) => {
       const tag = /^\s*(s\/l|sl|t\/p|tp)\b/i.exec(String(x.comment || ''));
@@ -1195,6 +1195,7 @@ function renderDayTrades() {
         <td><span class="tm-tag ${buy ? 'tm-tag-buy' : 'tm-tag-sell'}">${esc(String(x.trade_type).toUpperCase())}</span></td>
         <td class="text-right font-mono text-[11px]">${Number(x.volume).toFixed(2)}</td>
         <td class="text-right font-mono text-[11px] text-slate-400">${calPrice(x.open_price)} <span class="text-slate-600">→</span> <span class="text-slate-200">${calPrice(x.close_price)}</span></td>
+        ${tradeSlippageCell(x, i, 'day-trade')}
         <td class="text-right"><span class="tm-pnl ${x.net_profit > 0 ? 'tm-pnl-win' : x.net_profit < 0 ? 'tm-pnl-loss' : 'tm-pnl-flat'}">${formatUSD(x.net_profit)}</span></td>
       </tr>`;
     }).join('');
@@ -1339,8 +1340,8 @@ function renderTradesStats(t) {
 
 // Slippage reported by SlippageInspector.mq5. Positive = better fill than the reference,
 // negative = worse fill (the same sign convention as its chart panel).
-function tradeSlippageCell(t, i) {
-  const testid = `ea-trade-slippage-${i}`;
+function tradeSlippageCell(t, i, prefix = 'ea-trade') {
+  const testid = `${prefix}-slippage-${i}`;
   const s = t.slippage;
   if (!s) {
     return `<td class="text-right"><span class="tm-slip tm-slip-none" data-testid="${testid}" title="Not reported yet by Slippage Inspector">—</span></td>`;

@@ -817,8 +817,12 @@ router.get('/calendar/day', (req, res) => {
         const rows = db.prepare(`
             SELECT t.ticket, t.account_number, t.magic_number, t.symbol, t.trade_type, t.volume,
                    t.open_price, t.close_price, t.open_time, t.close_time,
-                   t.profit, t.commission, t.swap, t.net_profit, t.comment
+                   t.profit, t.commission, t.swap, t.net_profit, t.comment,
+                   s.status AS slip_status, s.slippage_points AS slip_points,
+                   s.slippage_cost AS slip_cost, s.source AS slip_source
             FROM trades t
+            LEFT JOIN trade_slippage s
+                ON s.account_number = t.account_number AND s.ticket = t.ticket
             WHERE ${DAY('t.close_time')} = ? ${f.sql}
             ORDER BY REPLACE(t.close_time, '.', '-') ASC, t.id ASC
             LIMIT 3000
@@ -842,7 +846,13 @@ router.get('/calendar/day', (req, res) => {
                 open_time: t.open_time,
                 close_time: t.close_time,
                 comment: t.comment || '',
-                net_profit: r2(t.net_profit)
+                net_profit: r2(t.net_profit),
+                slippage: t.slip_status ? {
+                    status: t.slip_status,
+                    points: t.slip_status === 'ok' ? Number(Number(t.slip_points).toFixed(4)) : null,
+                    cost: t.slip_status === 'ok' ? Number(Number(t.slip_cost).toFixed(4)) : null,
+                    source: t.slip_source || ''
+                } : null
             };
         });
 
